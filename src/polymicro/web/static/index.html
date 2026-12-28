@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="zh-CN" translate="no" class="notranslate">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="google" content="notranslate" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PolyMicro — Order Execution Inspector</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2309090b'/><path d='M8.5 21.5V10.5L16 17l7.5-6.5v11' stroke='%23ffffff' stroke-width='2.3' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- =========================================================
+       GLOBAL HEADER
+       ========================================================= -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <a href="#/" class="brand" id="brandHome">
+          <span class="brand-icon">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+              <path d="M2.5 12V4L8 8.8L13.5 4V12" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <span class="brand-word">PolyMicro</span>
+        </a>
+
+        <nav class="main-tabs" role="navigation">
+          <button type="button" class="nav-tab active" data-view="workbench" id="tabWorkbench">订单诊断</button>
+          <button type="button" class="nav-tab" data-view="docs" id="tabDocs">接口与字段文档</button>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <span class="mounted-pill mono" id="topTapeBadge"></span>
+
+        <label class="cex-check" id="cexToggleWrap">
+          <input type="checkbox" id="chkCex" checked />
+          <span id="lblCex">跨所行情</span>
+        </label>
+
+        <div class="lang-seg" role="radiogroup" aria-label="Language">
+          <button type="button" class="lang-btn active" data-lang="zh" id="langZh">中</button>
+          <button type="button" class="lang-btn" data-lang="en" id="langEn">EN</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- =========================================================
+       VIEW 1: UNIFIED SINGLE-SHEET ORDER INSPECTOR
+       (One cohesive architectural frame: Top Query Bar + Optional Batch Table + Summary/JSON Split)
+       ========================================================= -->
+  <main class="page-container" id="viewWorkbench">
+    <section class="workbench-sheet">
+      <!-- Band 1: Single-Row Query & Batch Modal Trigger -->
+      <div class="query-band">
+        <div class="query-fields">
+          <div class="qf-item">
+            <label for="sAsset" id="lblSAsset">币种</label>
+            <select id="sAsset" class="inp-ctrl">
+              <option value="BTC" selected>BTC</option>
+              <option value="ETH">ETH</option>
+              <option value="SOL">SOL</option>
+            </select>
+          </div>
+
+          <div class="qf-item">
+            <label for="sWindow" id="lblSWindow">周期</label>
+            <select id="sWindow" class="inp-ctrl">
+              <option value="5m" selected>5m</option>
+              <option value="15m">15m</option>
+            </select>
+          </div>
+
+          <div class="qf-item">
+            <label for="sType" id="lblSType">类型</label>
+            <select id="sType" class="inp-ctrl">
+              <option value="TAKER" selected>TAKER</option>
+              <option value="MAKER">MAKER</option>
+            </select>
+          </div>
+
+          <div class="qf-item">
+            <label for="sDir" id="lblSDir">方向</label>
+            <select id="sDir" class="inp-ctrl">
+              <option value="BUY_UP" selected>BUY UP</option>
+              <option value="BUY_DOWN">BUY DOWN</option>
+              <option value="SELL_UP">SELL UP</option>
+              <option value="SELL_DOWN">SELL DOWN</option>
+            </select>
+          </div>
+
+          <div class="qf-item">
+            <label for="sPrice" id="lblSPrice">委托价 ($)</label>
+            <input id="sPrice" type="number" step="0.01" min="0.001" max="0.999" class="inp-ctrl mono" value="0.50" />
+          </div>
+
+          <div class="qf-item">
+            <label for="sShares" id="lblSShares">数量</label>
+            <input id="sShares" type="number" step="1" min="0.1" class="inp-ctrl mono" value="120" />
+          </div>
+
+          <div class="qf-item qf-time">
+            <label for="sSendTs" id="lblSSend">发单时间 (Unix ms / UTC)</label>
+            <input id="sSendTs" type="text" class="inp-ctrl mono" value="1798425305427.0" />
+          </div>
+
+          <div class="qf-item qf-ack">
+            <label for="sAckTs" id="lblSAck">回执时间 (ms / +ms)</label>
+            <input id="sAckTs" type="text" class="inp-ctrl mono" value="1798425305501.0" placeholder="+74" />
+          </div>
+
+          <div class="qf-item">
+            <label for="sStatus" id="lblSStatus">订单状态</label>
+            <select id="sStatus" class="inp-ctrl">
+              <option value="KILLED" selected>KILLED</option>
+              <option value="FILLED">FILLED</option>
+              <option value="UNFILLED">UNFILLED</option>
+              <option value="REJECTED">REJECTED</option>
+            </select>
+          </div>
+
+          <div class="qf-actions">
+            <button type="button" class="btn-primary" id="btnRunSingle">诊断</button>
+            <button type="button" class="btn-outline" id="btnOpenBatchModal">批量导入</button>
+            <select id="selPreset" class="inp-ctrl preset-sel" aria-label="Preset Examples">
+              <option value="" id="optPresetPlaceholder">示例数据...</option>
+              <option value="s_inflight" id="optInFlight" selected>示例：在途被撤单</option>
+              <option value="s_presend" id="optPreSend">示例：发单前已撤</option>
+              <option value="s_sweep" id="optSweep">示例：在途被抢单</option>
+              <option value="s_filled" id="optFilled">示例：正常成交单</option>
+              <option value="b_taker" id="optBatchTaker">示例：批量吃单 (4 笔)</option>
+              <option value="b_maker" id="optBatchMaker">示例：批量挂单 (3 笔)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="query-subline">
+          <span class="mono t-muted" id="singleResolvedHint"></span>
+          <span class="err-txt" id="singleErr"></span>
+        </div>
+      </div>
+
+      <!-- Band 2: Batch Orders Master Table (Shown seamlessly inside the sheet when N >= 2) -->
+      <div class="batch-band hidden" id="batchListBand">
+        <div class="band-toolbar">
+          <div class="band-toolbar-left">
+            <span class="band-title" id="batchSummaryTitle">订单列表</span>
+            <div class="seg-inline" id="statusFilterSeg"></div>
+          </div>
+          <div class="band-toolbar-right">
+            <input type="text" id="inpOrderSearch" class="inp-ctrl sm-search" placeholder="搜索订单 ID 或结果..." />
+            <button type="button" class="btn-link" id="btnEditCurrentBatch">编辑列表</button>
+            <button type="button" class="btn-link" id="btnExportCsv">导出 CSV</button>
+          </div>
+        </div>
+
+        <div class="batch-scroll-wrap">
+          <table class="orders-table">
+            <thead id="blotterThead"></thead>
+            <tbody id="blotterTbody"></tbody>
+          </table>
+          <div class="empty-row hidden" id="blotterEmpty"></div>
+        </div>
+      </div>
+
+      <!-- Band 3: Unified Inspector Split (Left = Basic Summary & Timeline | Right = Raw JSON) -->
+      <div class="inspector-split" id="inspectorSplit">
+        <div class="inspector-summary-pane" id="summaryPane"></div>
+
+        <div class="inspector-json-pane">
+          <div class="json-pane-head">
+            <div class="json-head-left">
+              <span class="pane-label" id="lblRawJsonTitle">原始 JSON</span>
+              <div class="seg-inline hidden" id="jsonScopeSeg">
+                <button type="button" class="seg-opt active" data-jscope="order" id="jscopeOrder">当前订单</button>
+                <button type="button" class="seg-opt" data-jscope="full" id="jscopeFull">完整响应</button>
+              </div>
+            </div>
+            <button type="button" class="btn-outline sm" id="btnCopyJson">复制 JSON</button>
+          </div>
+          <pre class="json-viewer mono" id="rawJsonPre"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- =========================================================
+       BATCH IMPORT MODAL (Clean Popup for Multi-Order Paste / File Upload)
+       ========================================================= -->
+  <div class="modal-backdrop hidden" id="batchModalBackdrop">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="batchModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 class="modal-title" id="batchModalTitle">批量导入订单</h2>
+          <p class="modal-sub" id="batchModalSub">粘贴 CSV、JSON 数组或 JSONL 日志，或直接上传本地订单文件</p>
+        </div>
+        <button type="button" class="icon-close" id="btnCloseBatchModal" title="Esc">✕</button>
+      </div>
+
+      <div class="modal-toolbar">
+        <div class="modal-toolbar-left">
+          <button type="button" class="btn-outline sm" id="btnFillCsvTpl">填入 CSV 模板</button>
+          <button type="button" class="btn-outline sm" id="btnFillJsonTpl">填入 JSON 模板</button>
+          <input type="file" id="orderFileInput" accept=".csv,.json,.jsonl,.txt" class="hidden" />
+          <button type="button" class="btn-outline sm" id="btnUploadFile">选择文件 (.csv / .jsonl)</button>
+        </div>
+        <span class="mono t-muted" id="batchCountHint"></span>
+      </div>
+
+      <div class="modal-body">
+        <textarea id="batchTextarea" class="batch-editor mono" spellcheck="false"></textarea>
+        <div class="err-txt" id="batchModalErr"></div>
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" class="btn-outline" id="btnCancelBatchModal">取消</button>
+        <button type="button" class="btn-primary" id="btnRunBatchModal">开始批量诊断</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================
+       VIEW 2: API & FIELD REFERENCE DOCUMENTATION
+       ========================================================= -->
+  <section class="page-container hidden" id="viewDocs">
+    <div class="docs-sheet-wrap" id="docsContainer"></div>
+  </section>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

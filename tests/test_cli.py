@@ -1,0 +1,128 @@
+from __future__ import annotations
+
+import json
+import socket
+import weakref
+from dataclasses import replace
+from pathlib import Path
+
+import pyarrow.parquet as pq
+import pytest
+from conftest import order, write_tape
+
+import polymicro.cli.commands as cli_mod
+from polymicro.cli import analyze, main
+from polymicro.core import DataError
+
+
+def test_pure_three_table_offline_cli_html_and_parquet(tmp_path, tape, monkeypatch):
+    # Write ONLY the 3 required CLOB tables (no cex_ticks_ms.parquet, no settlement_ticks_1s.parquet)
+    rounds_dir = tmp_path / "tapes"
+    write_tape(rounds_dir / tape.meta.slug, tape, write_cex=False, write_settlement=False)
+
+    orders_file = tmp_path / "orders.jsonl"
+    orders_file.write_text(json.dumps(order(attempt_id="<script>ord</script>")) + "\n", encoding="utf-8")
+    out_html = tmp_path / "report.html"
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["polymicro", "analyze", "--orders", str(orders_file), "--tape-dir", str(rounds_dir), "--out", str(out_html)],
+    )
+    monkeypatch.setattr(socket, "socket", lambda *a, **k: pytest.fail("network call prohibited in CLI"))
+    main()
+
+    html = out_html.read_text(encoding="utf-8")
+    assert "CANCELED_IN_FLIGHT" in html and "&lt;script&gt;ord" in html
+    assert 'translate="no"' in html and "Methodology" in html
+    assert "settlement_window" not in html
+    assert out_html.stat().st_mode & 0o777 == 0o600
+
+    out_pq = tmp_path / "report.parquet"
+    summary = analyze(orders_file, rounds_dir, out_pq)
+    assert summary["attempts"] == 1 and summary["rounds"] == 1
+    rows = pq.ParquetFile(out_pq).read().to_pylist()
+    assert any(r["section"] == "Quoted spread × L1 OBI · execution friction & markout" for r in rows)
+
+
+def test_builtin_london_examples_end_to_end(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    ex_tapes = repo_root / "examples" / "tapes"
+    ex_taker = repo_root / "examples" / "orders_taker.csv"
+    ex_maker = repo_root / "examples" / "orders_maker.csv"
+
+    out_t = tmp_path / "taker_report.html"
+    s_t = analyze(ex_taker, ex_tapes, out_t)
+    assert s_t["attempts"] == 4 and s_t["gaps"] == 0 and s_t["conflicts"] == 0
+
+    out_m = tmp_path / "maker_report.html"
+    s_m = analyze(ex_maker, ex_tapes, out_m, include_cex=False)
+    assert s_m["attempts"] == 3 and s_m["gaps"] == 0 and s_m["conflicts"] == 0
+
+
+def test_thirty_day_streaming_o1_round_release(tmp_path, tape, monkeypatch):
+    orders_path = tmp_path / "orders.jsonl"
+    out_path = tmp_path / "report.html"
+    with orders_path.open("w", encoding="utf-8") as f:
+        for day in reversed(range(30)):
+            delta = day * 86_400_000
+            start = tape.meta.open_ts_ms + delta
+            m = replace(
+                tape.meta,
+                slug=f"btc-updown-5m-{start // 1000}",
+                open_ts_ms=start,
+                close_ts_ms=start + 300_000,
+            )
+
+            def shift(stream, d_ms=delta):
+                for r in stream:
+                    yield {
+                        k: v + d_ms * 1_000_000
+                        if k == "recv_ts_ns"
+                        else v + d_ms
+                        if k == "exchange_ts_ms"
+                        else v
+                        for k, v in r.items()
+                    }
+
+            daily = replace(
+                tape,
+                meta=m,
+                poly_deltas=list(shift(tape.poly_deltas)),
+                poly_trades=list(shift(tape.poly_trades)),
+                cex_ticks_ms=(),
+            )
+            write_tape(tmp_path / m.slug, daily, write_cex=False)
+            f.write(json.dumps(order(t=1000 + delta, ack=1100 + delta)) + "\n")
+
+    prev_ref = None
+    orig_engine = cli_mod.ForensicsEngine
+
+    def tracked_engine(data):
+        nonlocal prev_ref
+        assert prev_ref is None or prev_ref() is None
+        cur = orig_engine(data)
+        prev_ref = weakref.ref(cur)
+        return cur
+
+    monkeypatch.setattr(cli_mod, "ForensicsEngine", tracked_engine)
+    res = analyze(orders_path, tmp_path, out_path)
+    assert res["rounds"] == res["attempts"] == 30 and prev_ref() is None
+
+
+def test_ambiguous_multi_asset_window_resolved_by_asset_column(tmp_path, tape):
+    eth_tape = replace(
+        tape,
+        meta=replace(tape.meta, slug=tape.meta.slug.replace("btc", "eth"), coin="ETH"),
+    )
+    write_tape(tmp_path / tape.meta.slug, tape, write_cex=False)
+    write_tape(tmp_path / eth_tape.meta.slug, eth_tape, write_cex=False)
+
+    ambig = tmp_path / "ambig.jsonl"
+    ambig.write_text(json.dumps(order()) + "\n", encoding="utf-8")
+    with pytest.raises(DataError, match="ambiguous"):
+        analyze(ambig, tmp_path, tmp_path / "out.html")
+
+    disambig = tmp_path / "disambig.jsonl"
+    disambig.write_text(json.dumps(order(asset="ETH", window="5m")) + "\n", encoding="utf-8")
+    res = analyze(disambig, tmp_path, tmp_path / "out.html")
+    assert res["attempts"] == 1

@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "polymicro"
+version = "0.2.0"
+description = "Orderbook microstructure and post-trade execution TCA engine for 5m/15m binary prediction markets."
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.11"
+dependencies = ["pyarrow>=17"]
+
+[project.optional-dependencies]
+web = ["fastapi>=0.115", "uvicorn>=0.30"]
+test = ["polymicro[web]", "pytest>=8", "httpx>=0.27"]
+
+[project.scripts]
+polymicro = "polymicro.cli.commands:main"
+
+[tool.setuptools]
+include-package-data = false
+package-dir = {"" = "src"}
+packages = ["polymicro", "polymicro.core", "polymicro.io", "polymicro.cli", "polymicro.web"]
+
+[tool.setuptools.package-data]
+"polymicro.web" = ["static/*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
