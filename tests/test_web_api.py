@@ -121,3 +121,48 @@ def test_lru_cache_ttl_eviction(tape):
     assert cache.get(s1)[0] is e1
     cache.get(s3)
     assert len(calls) == 3
+
+
+def test_per_slug_concurrent_loading_and_coalescing(tape):
+    import threading
+
+    barrier = threading.Barrier(2, timeout=3.0)
+    load_counts: dict[str, int] = {}
+    cnt_lock = threading.Lock()
+
+    s_btc = tape.meta.slug
+    s_eth = s_btc.replace("btc", "eth")
+
+    class BarrierPort:
+        def load(self, slug: str):
+            with cnt_lock:
+                load_counts[slug] = load_counts.get(slug, 0) + 1
+            # Prove two distinct slugs enter load() simultaneously (would deadlock under a single global lock!)
+            if slug in (s_btc, s_eth):
+                barrier.wait()
+            return replace(tape, meta=replace(tape.meta, slug=slug, coin=slug.split("-")[0].upper()))
+
+    cache = RoundCache(BarrierPort(), capacity=16)
+
+    errs: list[Exception] = []
+
+    def worker(target_slug: str):
+        try:
+            cache.get(target_slug)
+        except Exception as exc:
+            errs.append(exc)
+
+    t1 = threading.Thread(target=worker, args=(s_btc,))
+    t2 = threading.Thread(target=worker, args=(s_eth,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=4.0)
+    t2.join(timeout=4.0)
+    assert not errs
+    assert load_counts[s_btc] == 1 and load_counts[s_eth] == 1
+
+    # Toggling use_cex=False reuses cached book with 0 extra port.load() calls
+    e_no_cex, _ = cache.get(s_btc, use_cex=False)
+    e_with_cex, _ = cache.get(s_btc, use_cex=True)
+    assert e_no_cex.book is e_with_cex.book
+    assert load_counts[s_btc] == 1

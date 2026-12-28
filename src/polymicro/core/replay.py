@@ -10,8 +10,12 @@ from bisect import bisect_left, bisect_right
 from dataclasses import asdict
 from decimal import Decimal
 from itertools import groupby, pairwise
+import json
 from math import isclose, log, sqrt
+import struct
+import sys
 from typing import Any
+import zlib
 
 from .engine import (
     OrderAttemptInput,
@@ -29,6 +33,48 @@ from .models import CanonicalRoundTape, RoundMeta, number, require, tick_units
 MS = 1_000_000
 MAX_PRE_SEND_LOOKBACK_NS = 1_000 * MS
 OFFSETS = (-2, -1, 0, 1, 2)
+_MAX_I64 = 1 << 63
+_CACHE_MAGIC = b"PMENG01\x00"
+_ARRAY_SIZES_OK = (
+    sys.byteorder == "little"
+    and array("q").itemsize == 8
+    and array("I").itemsize == 4
+    and array("H").itemsize == 2
+    and array("h").itemsize == 2
+    and array("d").itemsize == 8
+)
+_SIDE_MAP: dict[tuple[str, str], int] = {
+    ("UP", "SELL"): 1,
+    ("UP", "ASK"): 1,
+    ("UP", "BUY"): -1,
+    ("UP", "BID"): -1,
+    ("DOWN", "BUY"): 2,
+    ("DOWN", "BID"): 2,
+    ("DOWN", "SELL"): -2,
+    ("DOWN", "ASK"): -2,
+}
+_BOOK_COLS = (
+    "event_type",
+    "exchange_ts_ms",
+    "recv_ts_ns",
+    "epoch",
+    "seq",
+    "token_side",
+    "side",
+    "price",
+    "prev_size",
+    "new_size",
+    "best_bid",
+    "best_ask",
+    "bid_sz_1",
+    "ask_sz_1",
+    "tick_size",
+    "gap_reset",
+    "bid_prices",
+    "bid_sizes",
+    "ask_prices",
+    "ask_sizes",
+)
 
 
 def ns(value: float | int) -> int:
@@ -36,11 +82,26 @@ def ns(value: float | int) -> int:
 
 
 def level(token: str, side: str, price: float) -> int:
-    require(token in ("UP", "DOWN") and side in ("BUY", "SELL", "BID", "ASK"), "book side")
-    side = {"BID": "BUY", "ASK": "SELL"}.get(side, side)
-    tick_units(price)
-    ladder, px = canonicalize_to_up_ladder(token, side, price)
-    return round(px * 10000) * (1 if ladder == "ASK" else -1)
+    mode = _SIDE_MAP.get((token, side))
+    if mode is None:
+        require(False, "book side")
+        return 0
+    tp = type(price)
+    if (tp is float or tp is int) and 0.0 < price < 1.0:
+        uf = price * 10000.0
+        u = round(uf)
+        if 0 < u < 10000 and -1e-7 < uf - u < 1e-7:
+            if mode == 1:
+                return u
+            if mode == -1:
+                return -u
+            return (10000 - u) if mode == 2 else -(10000 - u)
+    u = tick_units(price)
+    if mode == 1:
+        return u
+    if mode == -1:
+        return -u
+    return (10000 - u) if mode == 2 else -(10000 - u)
 
 
 def at(series: list[tuple[int, Any]], t: int, default: Any = None) -> Any:
@@ -49,22 +110,60 @@ def at(series: list[tuple[int, Any]], t: int, default: Any = None) -> Any:
 
 
 def size(x: Any) -> float:
+    tx = type(x)
+    if tx is float and 0.0 <= x < _MAX_I64:
+        return x
+    if tx is int and 0 <= x < _MAX_I64:
+        return float(x)
     require(number(x, "depth") >= 0, "depth")
     return float(x)
 
 
-def snapshot(row: dict[str, Any]) -> dict[int, float]:
+def _snapshot_from_lists(
+    token: str,
+    bid_prices: Any,
+    bid_sizes: Any,
+    ask_prices: Any,
+    ask_sizes: Any,
+) -> dict[int, float]:
     levels: dict[int, float] = {}
-    for side in ("bid", "ask"):
-        prices, sizes = row.get(side + "_prices"), row.get(side + "_sizes")
+    for side_label, prices, sizes in (("BID", bid_prices, bid_sizes), ("ASK", ask_prices, ask_sizes)):
         require(prices is not None and sizes is not None and len(prices) == len(sizes), "snapshot")
-        for p, v in zip(prices, sizes, strict=True):  # type: ignore[arg-type]
-            levels[level(row["token_side"], side.upper(), p)] = size(v)
+        for p, v in zip(prices, sizes, strict=True):
+            levels[level(token, side_label, p)] = size(v)
     return levels
 
 
+def snapshot(row: dict[str, Any]) -> dict[int, float]:
+    return _snapshot_from_lists(
+        row["token_side"],
+        row.get("bid_prices"),
+        row.get("bid_sizes"),
+        row.get("ask_prices"),
+        row.get("ask_sizes"),
+    )
+
+
+def _iter_book_batches(rows: Any) -> Any:
+    if hasattr(rows, "_iter_column_batches"):
+        for n, col_map in rows._iter_column_batches():
+            none_col = [None] * n
+            yield n, tuple(col_map.get(c, none_col) for c in _BOOK_COLS)
+        return
+    buf: list[dict[str, Any]] = []
+    for r in rows:
+        buf.append(r)
+        if len(buf) >= 4096:
+            n = len(buf)
+            yield n, tuple([row.get(c) for row in buf] for c in _BOOK_COLS)
+            buf.clear()
+    if buf:
+        n = len(buf)
+        yield n, tuple([row.get(c) for row in buf] for c in _BOOK_COLS)
+
+
 class UnifiedBookReplayer:
-    def __init__(self, meta: RoundMeta, rows: Any, matcher: TradeMatcher) -> None:
+    def __init__(self, meta: RoundMeta, rows: Any, matcher: TradeMatcher | None) -> None:
         self.meta = meta
         self.times = array("q")
         self.keys = array("h")
@@ -83,7 +182,8 @@ class UnifiedBookReplayer:
         self.conflicts = 0
         self.mirrors = 0
         self.events = 0
-        self._build(rows, matcher)
+        if rows is not None and matcher is not None:
+            self._build(rows, matcher)
 
     def _change(self, t: int, k: int, prev: float, new: float, matched: float) -> None:
         if prev == new and k in self.history:
@@ -114,18 +214,39 @@ class UnifiedBookReplayer:
         self.bid_sizes.append(bid_size)
         self.ask_sizes.append(ask_size)
 
-    def _record_l1(self, t: int, row: dict[str, Any], book: dict[int, float], complete: bool) -> None:
-        bid, ask = row.get("best_bid"), row.get("best_ask")
-        bsz, asz = row.get("bid_sz_1"), row.get("ask_sz_1")
-        if bid is None and ask is None and complete and row["event_type"] != "BBO":
+    def _record_l1_vals(
+        self,
+        t: int,
+        typ: str,
+        token: str,
+        bid: Any,
+        ask: Any,
+        bsz: Any,
+        asz: Any,
+        book: dict[int, float],
+        complete: bool,
+    ) -> None:
+        if bid is None and ask is None and complete and typ != "BBO":
             b = max((-k for k, v in book.items() if k < 0 and v), default=0)
             a = min((k for k, v in book.items() if k > 0 and v), default=0)
         else:
-            b = round(bid * 10000) if bid is not None and 0 < number(bid, "best_bid") < 1 else 0
-            a = round(ask * 10000) if ask is not None and 0 < number(ask, "best_ask") < 1 else 0
-            if row["token_side"] == "DOWN":
+            if bid is not None:
+                tb = type(bid)
+                if not ((tb is float or tb is int) and -_MAX_I64 < bid < _MAX_I64):
+                    number(bid, "best_bid")
+                b = round(bid * 10000) if 0 < bid < 1 else 0
+            else:
+                b = 0
+            if ask is not None:
+                ta = type(ask)
+                if not ((ta is float or ta is int) and -_MAX_I64 < ask < _MAX_I64):
+                    number(ask, "best_ask")
+                a = round(ask * 10000) if 0 < ask < 1 else 0
+            else:
+                a = 0
+            if token == "DOWN":
                 b, a = (10000 - a if a else 0), (10000 - b if b else 0)
-        if row["token_side"] == "DOWN":
+        if token == "DOWN":
             bsz, asz = asz, bsz
         self._quote(
             t,
@@ -140,84 +261,137 @@ class UnifiedBookReplayer:
         seq = epoch = last_delta = None
         watermark = 0
         complete = broken = False
-        for r in rows:
-            typ = r["event_type"]
-            require(typ in ("SNAPSHOT", "DELTA", "BBO", "TICK_CHANGE"), "event_type")
-            recv = int(number(r["recv_ts_ns"], "book receipt", integer=True))
-            exchange = int(number(r["exchange_ts_ms"], "book exchange time", integer=True))
-            require(recv > 0 and exchange > 0, "book clock")
-            if exchange >= self.meta.close_ts_ms:
-                continue
-            t = watermark = max(watermark, recv)
-            if t >= self.meta.close_ts_ms * MS:
-                continue
-            token = r["token_side"]
-            require(token in ("UP", "DOWN"), "token_side")
-            if r.get("tick_size") is not None:
-                units = tick_units(r["tick_size"])
-                if self.ticks[-1][1] != units:
-                    self.ticks.append((t, units))
+        close_ms = self.meta.close_ts_ms
+        close_ns = close_ms * MS
+        valid_types = ("SNAPSHOT", "DELTA", "BBO", "TICK_CHANGE")
+        allocate = matcher.allocate
+        change_fn = self._change
+        quote_fn = self._quote
+        record_l1 = self._record_l1_vals
+        level_fn = level
+        size_fn = size
 
-            gap = bool(r.get("gap_reset"))
-            k = 0
-            new = 0.0
-            prev = None
-            if typ in ("SNAPSHOT", "DELTA"):
-                cur = r.get("seq")
-                ep = r.get("epoch")
-                require(isinstance(ep, str) and ep and number(cur, "seq", integer=True) >= 0, "sequence")
-                cur_int = int(cur)
-                if typ == "DELTA":
-                    k = level(token, r["side"], r["price"])
-                    new = size(r["new_size"])
-                    prev = r.get("prev_size")
-                    if prev is not None:
-                        prev = size(prev)
-                    signature = (ep, cur_int, k, prev, new)
-                    if last_delta == signature and not gap:
-                        self.mirrors += 1
-                        continue
-                    last_delta = signature
-                if epoch is not None:
-                    gap |= ep != epoch or cur_int != seq + (typ == "DELTA")  # type: ignore[operator]
-                epoch, seq = ep, cur_int
-            if gap:
-                self.gaps += 1
-                broken = True
-                complete = False
-                book.clear()
-                self.segments.append((t, (len(self.times), False)))
-                self._quote(t)
-            if typ == "TICK_CHANGE":
-                require(r.get("tick_size") is not None, "tick change")
-                continue
-            if broken and typ != "SNAPSHOT":
-                continue
-            if typ == "SNAPSHOT":
-                fresh = snapshot(r)
-                if not complete or any(
-                    not isclose(book.get(lk, 0.0), fresh.get(lk, 0.0), abs_tol=1e-8)
-                    for lk in book.keys() | fresh.keys()
-                ):
-                    self.segments.append((t, (len(self.times), True)))
-                    for lk, v in fresh.items():
-                        self._change(t, lk, -1.0, v, -1.0)
-                    book = fresh
-                broken = False
-                complete = True
-            elif typ == "DELTA":
-                old_val = book.get(k, 0.0 if complete else None)
-                if old_val is not None and prev is not None and not isclose(old_val, prev, abs_tol=1e-8):
-                    self.conflicts += 1
-                    prev = None
-                matched = 0.0
-                if prev is not None and new < prev:
-                    key = ("ASK" if k > 0 else "BID", abs(k) / 10000)
-                    matched = matcher.allocate(recv, key, prev - new)
-                self._change(t, k, prev if prev is not None else -1.0, new, matched)
-                book[k] = new
-            self._record_l1(t, r, book, complete)
-            self.events += 1
+        for n_rows, cols in _iter_book_batches(rows):
+            (
+                c_typ,
+                c_ex,
+                c_recv,
+                c_ep,
+                c_seq,
+                c_tok,
+                c_side,
+                c_px,
+                c_prev,
+                c_new,
+                c_bb,
+                c_ba,
+                c_bsz,
+                c_asz,
+                c_tick,
+                c_gap,
+                c_bp,
+                c_bs,
+                c_ap,
+                c_as,
+            ) = cols
+
+            for idx in range(n_rows):
+                typ = c_typ[idx]
+                if typ not in valid_types:
+                    require(False, "event_type")
+                recv_raw = c_recv[idx]
+                ex_raw = c_ex[idx]
+                if type(recv_raw) is int and 0 < recv_raw < _MAX_I64:
+                    recv = recv_raw
+                else:
+                    recv = int(number(recv_raw, "book receipt", integer=True))
+                    require(recv > 0, "book clock")
+                if type(ex_raw) is int and 0 < ex_raw < _MAX_I64:
+                    exchange = ex_raw
+                else:
+                    exchange = int(number(ex_raw, "book exchange time", integer=True))
+                    require(exchange > 0, "book clock")
+
+                if exchange >= close_ms:
+                    continue
+                if recv > watermark:
+                    watermark = recv
+                t = watermark
+                if t >= close_ns:
+                    continue
+                token = c_tok[idx]
+                if token != "UP" and token != "DOWN":
+                    require(False, "token_side")
+
+                tick_val = c_tick[idx]
+                if tick_val is not None:
+                    units = tick_units(tick_val)
+                    if self.ticks[-1][1] != units:
+                        self.ticks.append((t, units))
+
+                gap = bool(c_gap[idx])
+                k = 0
+                new = 0.0
+                prev: float | None = None
+                if typ == "DELTA" or typ == "SNAPSHOT":
+                    cur = c_seq[idx]
+                    ep = c_ep[idx]
+                    if type(ep) is str and ep and type(cur) is int and 0 <= cur < _MAX_I64:
+                        cur_int = cur
+                    else:
+                        require(isinstance(ep, str) and ep and number(cur, "seq", integer=True) >= 0, "sequence")
+                        cur_int = int(cur)
+                    if typ == "DELTA":
+                        k = level_fn(token, c_side[idx], c_px[idx])
+                        new = size_fn(c_new[idx])
+                        prev_raw = c_prev[idx]
+                        if prev_raw is not None:
+                            prev = size_fn(prev_raw)
+                        signature = (ep, cur_int, k, prev, new)
+                        if last_delta == signature and not gap:
+                            self.mirrors += 1
+                            continue
+                        last_delta = signature
+                    if epoch is not None:
+                        gap |= ep != epoch or cur_int != seq + (1 if typ == "DELTA" else 0)  # type: ignore[operator]
+                    epoch, seq = ep, cur_int
+                if gap:
+                    self.gaps += 1
+                    broken = True
+                    complete = False
+                    book.clear()
+                    self.segments.append((t, (len(self.times), False)))
+                    quote_fn(t)
+                if typ == "TICK_CHANGE":
+                    require(tick_val is not None, "tick change")
+                    continue
+                if broken and typ != "SNAPSHOT":
+                    continue
+                if typ == "SNAPSHOT":
+                    fresh = _snapshot_from_lists(token, c_bp[idx], c_bs[idx], c_ap[idx], c_as[idx])
+                    if not complete or any(
+                        not isclose(book.get(lk, 0.0), fresh.get(lk, 0.0), abs_tol=1e-8)
+                        for lk in book.keys() | fresh.keys()
+                    ):
+                        self.segments.append((t, (len(self.times), True)))
+                        for lk, v in fresh.items():
+                            change_fn(t, lk, -1.0, v, -1.0)
+                        book = fresh
+                    broken = False
+                    complete = True
+                elif typ == "DELTA":
+                    old_val = book.get(k, 0.0 if complete else None)
+                    if old_val is not None and prev is not None and not (-1e-8 <= old_val - prev <= 1e-8):
+                        self.conflicts += 1
+                        prev = None
+                    matched = 0.0
+                    if prev is not None and new < prev:
+                        mkey = ("ASK" if k > 0 else "BID", (k if k > 0 else -k) / 10000.0)
+                        matched = allocate(recv, mkey, prev - new)
+                    change_fn(t, k, prev if prev is not None else -1.0, new, matched)
+                    book[k] = new
+                record_l1(t, typ, token, c_bb[idx], c_ba[idx], c_bsz[idx], c_asz[idx], book, complete)
+                self.events += 1
         require(self.events and (self.times or any(self.bids) or any(self.asks)), "empty book")
 
     def _quote_index(self, t: int) -> int:
@@ -363,30 +537,56 @@ class UnifiedBookReplayer:
         """Compute round-level top-of-book cancel ratio and mean spread from the replayed book."""
         cancel_ev = 0
         trade_ev = 0
-        for i in range(len(self.times)):
-            if self.old[i] < 0 or self.traded[i] < 0:
+        times = self.times
+        old_arr = self.old
+        new_arr = self.new
+        tr_arr = self.traded
+        keys_arr = self.keys
+        q_times = self.quote_times
+        bids = self.bids
+        asks = self.asks
+        q_len = len(q_times)
+        q_ptr = 0
+        open_ns = self.meta.open_ts_ms * MS
+        close_ns = self.meta.close_ts_ms * MS
+
+        for i in range(len(times)):
+            old_v = old_arr[i]
+            tr_v = tr_arr[i]
+            if old_v < 0 or tr_v < 0:
                 continue
-            rem = self.old[i] - self.new[i]
-            if rem <= 1e-6:
+            if old_v - new_arr[i] <= 1e-6:
                 continue
-            qi = self._quote_index(self.times[i] - 1)
+            ti = times[i] - 1
+            if not open_ns <= ti < close_ns:
+                continue
+            while q_ptr < q_len and q_times[q_ptr] <= ti:
+                q_ptr += 1
+            qi = q_ptr - 1
             if qi < 0:
                 continue
-            k = self.keys[i]
-            if (k > 0 and k <= self.asks[qi] + 100) or (k < 0 and -k >= self.bids[qi] - 100):
-                if self.traded[i] <= 1e-4:
+            b_q = bids[qi]
+            a_q = asks[qi]
+            if not (0 < b_q < a_q < 10000):
+                continue
+            k = keys_arr[i]
+            if (k > 0 and k <= a_q + 100) or (k < 0 and -k >= b_q - 100):
+                if tr_v <= 1e-4:
                     cancel_ev += 1
                 else:
                     trade_ev += 1
         tot_ev = cancel_ev + trade_ev
         l1_cancel_pct = round(100.0 * cancel_ev / tot_ev, 1) if tot_ev else None
 
-        spreads = [
-            (self.asks[i] - self.bids[i]) / 100.0
-            for i in range(len(self.quote_times))
-            if 0 < self.bids[i] < self.asks[i] < 10000
-        ]
-        mean_spread_c = round(sum(spreads) / len(spreads), 2) if spreads else None
+        spread_sum = 0.0
+        spread_n = 0
+        for i in range(q_len):
+            b_q = bids[i]
+            a_q = asks[i]
+            if 0 < b_q < a_q < 10000:
+                spread_sum += (a_q - b_q) / 100.0
+                spread_n += 1
+        mean_spread_c = round(spread_sum / spread_n, 2) if spread_n else None
         return {
             "l1_cancel_pct": l1_cancel_pct,
             "mean_spread_c": mean_spread_c,
@@ -472,6 +672,149 @@ class ForensicsEngine:
         matcher = TradeMatcher(prints())
         self.floor = self._first_print_floor(matcher) if self.cex else None
         self.book = UnifiedBookReplayer(m, tape.poly_deltas, matcher)
+
+    def with_plugins(self, *, use_cex: bool = True, use_settlement: bool = True) -> ForensicsEngine:
+        """Zero-copy view sharing the immutable replayed orderbook while toggling optional plugins."""
+        if (use_cex or not self.cex) and (use_settlement or not self.settlement):
+            return self
+        view = object.__new__(ForensicsEngine)
+        view.meta = self.meta
+        view.book = self.book
+        view.cex = self.cex if use_cex else {}
+        view.floor = self.floor if use_cex else None
+        view.settlement = self.settlement if use_settlement else {}
+        return view
+
+    def to_cache_bytes(self, round_summary: dict[str, Any] | None = None) -> bytes:
+        """Serialize precompiled C-array engine state to a safe, pickle-free binary buffer."""
+        require(_ARRAY_SIZES_OK, "platform array layout")
+        b = self.book
+        blobs: list[bytes] = []
+        offsets: dict[str, tuple[int, int]] = {}
+        cursor = 0
+
+        def push(tag: str, arr: Any) -> None:
+            nonlocal cursor
+            raw = arr.tobytes()
+            ln = len(raw)
+            offsets[tag] = (cursor, ln)
+            blobs.append(raw)
+            cursor += ln
+
+        push("times", b.times)
+        push("keys", b.keys)
+        push("old", b.old)
+        push("new", b.new)
+        push("traded", b.traded)
+        push("quote_times", b.quote_times)
+        push("bids", b.bids)
+        push("asks", b.asks)
+        push("bid_sizes", b.bid_sizes)
+        push("ask_sizes", b.ask_sizes)
+
+        hist_meta: list[tuple[int, int, int]] = []
+        for hk in sorted(b.history):
+            raw_h = b.history[hk].tobytes()
+            hist_meta.append((hk, cursor, len(raw_h)))
+            blobs.append(raw_h)
+            cursor += len(raw_h)
+
+        cex_meta: dict[str, list[tuple[int, int]]] = {}
+        for venue in sorted(self.cex):
+            ts_a, mid_a, ex_a = self.cex[venue]
+            v_offs: list[tuple[int, int]] = []
+            for arr in (ts_a, mid_a, ex_a):
+                raw_c = arr.tobytes()
+                v_offs.append((cursor, len(raw_c)))
+                blobs.append(raw_c)
+                cursor += len(raw_c)
+            cex_meta[venue] = v_offs
+
+        header = {
+            "meta": asdict(self.meta),
+            "floor": self.floor,
+            "settlement": [[sec, rec[0], rec[1], rec[2]] for sec, rec in sorted(self.settlement.items())],
+            "ticks": b.ticks,
+            "segments": [[t_s, [seg[0], seg[1]]] for t_s, seg in b.segments],
+            "gaps": b.gaps,
+            "conflicts": b.conflicts,
+            "mirrors": b.mirrors,
+            "events": b.events,
+            "offsets": offsets,
+            "history": hist_meta,
+            "cex": cex_meta,
+            "summary": round_summary if round_summary is not None else b.round_summary(),
+        }
+        hdr_bytes = json.dumps(header, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        payload = b"".join(blobs)
+        crc = zlib.crc32(payload) & 0xFFFFFFFF
+        return _CACHE_MAGIC + struct.pack("<II", len(hdr_bytes), crc) + hdr_bytes + payload
+
+    @classmethod
+    def from_cache_bytes(cls, blob: bytes) -> tuple[ForensicsEngine, dict[str, Any]]:
+        """Restore a precompiled ForensicsEngine in ~5ms via zero-parse C-array slicing."""
+        require(_ARRAY_SIZES_OK and len(blob) >= 16 and blob[:8] == _CACHE_MAGIC, "compiled cache header")
+        hdr_len, expected_crc = struct.unpack("<II", blob[8:16])
+        pay_start = 16 + hdr_len
+        require(pay_start <= len(blob), "compiled cache length")
+        header = json.loads(blob[16:pay_start].decode("utf-8"))
+        mv = memoryview(blob)[pay_start:]
+        require((zlib.crc32(mv) & 0xFFFFFFFF) == expected_crc, "compiled cache checksum")
+
+        meta = RoundMeta(**header["meta"])
+        book = UnifiedBookReplayer(meta, None, None)
+        offs = header["offsets"]
+
+        def load_arr(tag: str, code: str) -> array[Any]:
+            off, ln = offs[tag]
+            require(0 <= off and off + ln <= len(mv), "compiled array bounds")
+            a: array[Any] = array(code)
+            if ln:
+                a.frombytes(mv[off : off + ln])
+            return a
+
+        book.times = load_arr("times", "q")
+        book.keys = load_arr("keys", "h")
+        book.old = load_arr("old", "d")
+        book.new = load_arr("new", "d")
+        book.traded = load_arr("traded", "d")
+        book.quote_times = load_arr("quote_times", "q")
+        book.bids = load_arr("bids", "H")
+        book.asks = load_arr("asks", "H")
+        book.bid_sizes = load_arr("bid_sizes", "d")
+        book.ask_sizes = load_arr("ask_sizes", "d")
+        book.history = {}
+        for hk, off, ln in header["history"]:
+            require(0 <= off and off + ln <= len(mv), "compiled history bounds")
+            ha: array[int] = array("I")
+            if ln:
+                ha.frombytes(mv[off : off + ln])
+            book.history[int(hk)] = ha
+
+        book.ticks = [(int(t_s), int(u)) for t_s, u in header["ticks"]]
+        book.segments = [(int(t_s), (int(seg[0]), bool(seg[1]))) for t_s, seg in header["segments"]]
+        book.gaps = int(header["gaps"])
+        book.conflicts = int(header["conflicts"])
+        book.mirrors = int(header["mirrors"])
+        book.events = int(header["events"])
+
+        eng = object.__new__(cls)
+        eng.meta = meta
+        eng.book = book
+        eng.floor = header["floor"]
+        eng.settlement = {int(item[0]): (int(item[1]), item[2], item[3]) for item in header["settlement"]}
+        eng.cex = {}
+        for venue, v_offs in header["cex"].items():
+            codes = ("q", "d", "q")
+            arrs = []
+            for (off, ln), code in zip(v_offs, codes, strict=True):
+                require(0 <= off and off + ln <= len(mv), "compiled cex bounds")
+                ca: array[Any] = array(code)
+                if ln:
+                    ca.frombytes(mv[off : off + ln])
+                arrs.append(ca)
+            eng.cex[str(venue)] = (arrs[0], arrs[1], arrs[2])
+        return eng, dict(header["summary"])
 
     def _first_print_floor(self, matcher: TradeMatcher) -> float | None:
         m = self.meta

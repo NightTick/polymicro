@@ -167,3 +167,32 @@ def test_same_ms_repeated_depletions_and_ns_jitter_boundary(tape):
 def test_malformed_orders_fail_closed(kw):
     with pytest.raises(DataError):
         parse_attempt(order(**kw))
+
+
+def test_compiled_binary_cache_parity_zero_copy_plugins_and_corruption_guard():
+    full_tape = make_tape(with_cex=True, with_settlement=True)
+    eng = ForensicsEngine(full_tape)
+    rsum = eng.book.round_summary()
+    blob = eng.to_cache_bytes(rsum)
+
+    restored, rsum_restored = ForensicsEngine.from_cache_bytes(blob)
+    assert rsum_restored == rsum
+    assert restored.floor == eng.floor
+
+    for kw in ({}, {"t": 285_100, "ack": None}, {"role": "MAKER", "side": "SELL"}):
+        att = parse_attempt(order(**kw))
+        assert restored.evaluate(att) == eng.evaluate(att)
+
+    # Zero-copy plugin view shares the immutable book without mutating the base engine
+    stripped = restored.with_plugins(use_cex=False, use_settlement=False)
+    assert stripped.book is restored.book
+    assert stripped.cex == {} and stripped.floor is None and stripped.settlement == {}
+    assert restored.cex and restored.settlement
+
+    # Corrupted payload byte or invalid magic must fail closed with DataError
+    tampered = bytearray(blob)
+    tampered[-1] ^= 0xFF
+    with pytest.raises(DataError):
+        ForensicsEngine.from_cache_bytes(bytes(tampered))
+    with pytest.raises(DataError):
+        ForensicsEngine.from_cache_bytes(b"BADMAGIC" + blob[8:])

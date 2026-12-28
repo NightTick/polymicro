@@ -18,16 +18,25 @@ class DataError(ValueError):
     """Invalid or incomplete evidence. Messages never reflect raw sensitive input values."""
 
 
+_MAX_I64 = 1 << 63
+
+
 def require(ok: Any, field: str) -> None:
     if not ok:
         raise DataError(f"invalid {field}")
 
 
 def number(value: Any, field: str, *, integer: bool = False) -> int | float:
+    t = type(value)
+    if integer:
+        if t is int and -_MAX_I64 < value < _MAX_I64:
+            return value
+    elif (t is float or t is int) and -_MAX_I64 < value < _MAX_I64:
+        return value
     require(
         isinstance(value, (float, int))
         and not isinstance(value, bool)
-        and abs(value) < 2**63
+        and abs(value) < _MAX_I64
         and math.isfinite(value),
         field,
     )

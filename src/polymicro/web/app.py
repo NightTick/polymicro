@@ -9,7 +9,9 @@ from __future__ import annotations
 import csv
 import json
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, fields, replace
+import os
 from pathlib import Path
 from threading import Lock
 from time import monotonic
@@ -45,32 +47,43 @@ def _resolve_examples_dir(port: TapePort | None) -> Path:
 
 
 class RoundCache:
-    """Thread-safe bounded LRU cache holding prepared read-only ForensicsEngine instances."""
+    """Thread-safe bounded LRU cache holding prepared read-only ForensicsEngine instances with per-slug locking."""
 
     def __init__(
         self,
         port: TapePort | None = None,
-        capacity: int = 8,
+        capacity: int | None = None,
         clock: Any = monotonic,
         *,
         include_cex: bool = True,
         include_settlement: bool = True,
     ) -> None:
         self.port = port
-        self.capacity = capacity
+        default_cap = int(os.environ.get("POLYMICRO_MEM_CACHE_ROUNDS", "48") or "48")
+        self.capacity = max(1, capacity if capacity is not None else default_cap)
         self.clock = clock
         self.include_cex = include_cex
         self.include_settlement = include_settlement
-        self.items: OrderedDict[tuple[str, bool, bool], tuple[float, ForensicsEngine, dict[str, Any]]] = OrderedDict()
+        self.items: OrderedDict[str, tuple[float, ForensicsEngine, dict[str, Any]]] = OrderedDict()
         self.lock = Lock()
-        self.loader = Lock()
+        self._slug_locks: dict[str, Lock] = {}
 
-    def _cached(self, key: tuple[str, bool, bool]) -> tuple[ForensicsEngine, dict[str, Any]] | None:
+    def _lock_for(self, slug: str) -> Lock:
         with self.lock:
-            if key in self.items:
-                expires, engine, summary = self.items.pop(key)
+            lk = self._slug_locks.get(slug)
+            if lk is None:
+                if len(self._slug_locks) > 2048:
+                    # Prune only unlocked entries so active loaders remain serialized
+                    self._slug_locks = {k: v for k, v in self._slug_locks.items() if v.locked()}
+                lk = self._slug_locks.setdefault(slug, Lock())
+            return lk
+
+    def _cached(self, slug: str) -> tuple[ForensicsEngine, dict[str, Any]] | None:
+        with self.lock:
+            if slug in self.items:
+                expires, engine, summary = self.items.pop(slug)
                 if self.clock() < expires:
-                    self.items[key] = (expires, engine, summary)
+                    self.items[slug] = (expires, engine, summary)
                     return engine, summary
         return None
 
@@ -83,31 +96,40 @@ class RoundCache:
     ) -> tuple[ForensicsEngine, dict[str, Any]]:
         eff_cex = self.include_cex if use_cex is None else (self.include_cex and use_cex)
         eff_settle = self.include_settlement if use_settlement is None else (self.include_settlement and use_settlement)
-        cache_key = (slug, eff_cex, eff_settle)
 
-        hit = self._cached(cache_key)
+        hit = self._cached(slug)
         if hit is not None:
-            return hit
+            eng, round_sum = hit
+            return eng.with_plugins(use_cex=eff_cex, use_settlement=eff_settle), round_sum
 
-        with self.loader:
-            hit = self._cached(cache_key)
+        slug_lock = self._lock_for(slug)
+        with slug_lock:
+            hit = self._cached(slug)
             if hit is not None:
-                return hit
+                eng, round_sum = hit
+                return eng.with_plugins(use_cex=eff_cex, use_settlement=eff_settle), round_sum
             if self.port is None:
                 raise LookupError("tape_source_unconfigured")
-            tape = self.port.load(slug)
-            if not eff_cex:
-                tape = replace(tape, cex_ticks_ms=())
-            if not eff_settle:
-                tape = replace(tape, settlement_ticks_1s=())
-            engine = ForensicsEngine(tape)
+
+            if hasattr(self.port, "load_compiled"):
+                engine, round_sum = self.port.load_compiled(slug)  # type: ignore[attr-defined]
+                if not self.include_cex or not self.include_settlement:
+                    engine = engine.with_plugins(use_cex=self.include_cex, use_settlement=self.include_settlement)
+            else:
+                tape = self.port.load(slug)
+                if not self.include_cex:
+                    tape = replace(tape, cex_ticks_ms=())
+                if not self.include_settlement:
+                    tape = replace(tape, settlement_ticks_1s=())
+                engine = ForensicsEngine(tape)
+                round_sum = engine.book.round_summary()
+
             require(engine.meta.slug == slug, "market")
-            round_sum = engine.book.round_summary()
             with self.lock:
-                self.items[cache_key] = (self.clock() + TTL, engine, round_sum)
-                if len(self.items) > self.capacity:
+                self.items[slug] = (self.clock() + TTL, engine, round_sum)
+                while len(self.items) > self.capacity:
                     self.items.popitem(last=False)
-            return engine, round_sum
+            return engine.with_plugins(use_cex=eff_cex, use_settlement=eff_settle), round_sum
 
 
 def _json_resp(content: Any, status: int = 200) -> JSONResponse:
@@ -219,14 +241,28 @@ def create_app(
                 if cache.port is None:
                     return _json_resp({"error": "tape_source_unconfigured"}, 503)
                 known = cache.port.list_rounds() if hasattr(cache.port, "list_rounds") else []  # type: ignore[attr-defined]
+                resolved = [
+                    (_resolve_slug(slug_hint, coin, period, attempt.send_ts_ms, known), attempt)
+                    for slug_hint, coin, period, attempt in normalized
+                ]
+                distinct_slugs = list(dict.fromkeys(s for s, _ in resolved))
+                uncached_slugs = [s for s in distinct_slugs if cache._cached(s) is None]
+                if len(uncached_slugs) >= 2:
+                    with ThreadPoolExecutor(max_workers=min(6, len(uncached_slugs))) as pool:
+                        list(
+                            pool.map(
+                                lambda s: cache.get(s, use_cex=use_cex, use_settlement=use_settle),
+                                uncached_slugs,
+                            )
+                        )
+
                 matrices = Matrices()
                 seen_rounds: dict[str, dict[str, Any]] = {}
                 verdicts_out: list[dict[str, Any]] = []
                 any_cex = False
                 any_settle = False
 
-                for slug_hint, coin, period, attempt in normalized:
-                    slug = _resolve_slug(slug_hint, coin, period, attempt.send_ts_ms, known)
+                for slug, attempt in resolved:
                     engine, round_sum = cache.get(slug, use_cex=use_cex, use_settlement=use_settle)
                     if slug not in seen_rounds:
                         matrices.observe_round(engine.book)
