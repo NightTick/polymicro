@@ -269,6 +269,8 @@ def analyze(
                 rounds=matrices.rounds,
                 rejected=matrices.rejected,
                 unknown=matrices.unknown,
+                gap_affected=matrices.gap_affected,
+                gap_affected_pct=matrices.gap_affected_pct,
                 gaps=matrices.gaps,
                 conflicts=matrices.conflicts,
             )

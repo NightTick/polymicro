@@ -368,6 +368,11 @@
     if (c === "REJECTED") {
       return zh ? "柜台拒绝，未进入盘口撮合" : "Rejected before matching";
     }
+    if (v.gap_affected) {
+      return zh
+        ? "订单窗口跨越 L2 盘口断序重置区间，已按 Fail-Closed 跳过归因"
+        : "Order window spans an L2 sequence gap; skipped fail-closed";
+    }
     return zh
       ? `发单时 UP 买一/卖一 ${v.l1_bid_c ?? "-"}¢ / ${v.l1_ask_c ?? "-"}¢，公开 L2 帧无跨越记录`
       : `UP L1 bid/ask ${v.l1_bid_c ?? "-"}¢ / ${v.l1_ask_c ?? "-"}¢; no L2 depletion boundary observed`;
@@ -506,9 +511,15 @@
     const filledN = verdicts.filter((v) => v.status === "FILLED").length;
     const unfilledN = verdicts.length - filledN;
 
+    const gapN = apiData.summary && apiData.summary.gap_affected ? apiData.summary.gap_affected : 0;
+    const gapPct = apiData.summary && apiData.summary.gap_affected_pct ? apiData.summary.gap_affected_pct : 0;
+    const gapSuffix = gapN > 0
+      ? (zh ? ` · 断号波及 ${gapN} (${gapPct}%)` : ` · ${gapN} gap-affected (${gapPct}%)`)
+      : "";
+
     document.getElementById("batchSummaryTitle").textContent = zh
-      ? `订单列表（共 ${verdicts.length} 笔 · 成交 ${filledN} · 未成交 ${unfilledN}）`
-      : `Orders (${verdicts.length} total · ${filledN} filled · ${unfilledN} unfilled)`;
+      ? `订单列表（共 ${verdicts.length} 笔 · 成交 ${filledN} · 未成交 ${unfilledN}${gapSuffix}）`
+      : `Orders (${verdicts.length} total · ${filledN} filled · ${unfilledN} unfilled${gapSuffix})`;
 
     const segs = [
       ["ALL", zh ? `全部 (${verdicts.length})` : `All (${verdicts.length})`],

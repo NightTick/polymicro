@@ -59,8 +59,12 @@ class Matrices:
         self.grid: dict[tuple[int, str], Cell] = defaultdict(Cell)
         self.offsets: dict[int, Cell] = {o: Cell() for o in OFFSETS}
         self.friction: dict[tuple[str, int], Cell] = defaultdict(Cell)
-        self.total = self.rejected = self.unknown = 0
+        self.total = self.rejected = self.unknown = self.gap_affected = 0
         self.rounds = self.conflicts = self.gaps = 0
+
+    @property
+    def gap_affected_pct(self) -> float:
+        return round(100.0 * self.gap_affected / self.total, 2) if self.total else 0.0
 
     def observe_round(self, book: UnifiedBookReplayer) -> None:
         self.rounds += 1
@@ -70,6 +74,7 @@ class Matrices:
     def add(self, v: OrderMicrostructureVerdict) -> None:
         self.total += 1
         self.unknown += int(v.outcome_code == "UNKNOWN")
+        self.gap_affected += int(bool(v.gap_affected))
         if v.status == "REJECTED":
             self.rejected += 1
             return

@@ -196,3 +196,86 @@ def test_compiled_binary_cache_parity_zero_copy_plugins_and_corruption_guard():
         ForensicsEngine.from_cache_bytes(bytes(tampered))
     with pytest.raises(DataError):
         ForensicsEngine.from_cache_bytes(b"BADMAGIC" + blob[8:])
+
+
+def test_stale_snapshot_ignore_null_prev_size_multilevel_seq_and_gap_affected_pct(tmp_path):
+    from fastapi.testclient import TestClient
+    from polymicro.cli import analyze
+    from polymicro.web import create_app
+    from conftest import write_tape
+
+    # 1. Raw user-supplied WS L2 tape: prev_size=None, multi-level same-seq sweep, and a delayed stale SNAPSHOT (seq=1 after seq=2)
+    user_l2_rows = [
+        snap(0, seq=1),
+        # Atomic multi-level batch at seq=2 across 0.52 and 0.54 with interleaved UP/DOWN mirrors and prev_size=None
+        event(1100, 2, prev=None, new=0, side="SELL", price=0.52),
+        event(1100, 2, prev=None, new=10, side="SELL", price=0.54, best_ask=0.54, ask_sz_1=10.0),
+        event(1100, 2, prev=None, new=0, token_side="DOWN", side="BUY", price=0.48),
+        event(1100, 2, prev=None, new=10, token_side="DOWN", side="BUY", price=0.46),
+        # Delayed periodic SNAPSHOT from seq=1 arriving 60ms late at t=1160 -> must NOT roll back book or trigger false gap!
+        snap(1160, seq=1),
+        # Contiguous next sequence seq=3 with prev_size=None
+        event(1200, 3, prev=None, new=20, side="SELL", price=0.52),
+    ]
+    clean_user_tape = make_tape(user_l2_rows)
+    eng = ForensicsEngine(clean_user_tape)
+    assert eng.book.gaps == 0
+    assert eng.book.mirrors == 2
+
+    # Deterministic cancel/trade attribution succeeds even though user L2 supplied prev_size=None!
+    v_det = eng.evaluate(parse_attempt(order(t=1000, ack=1150)))
+    assert v_det.outcome_code == "CANCELED_IN_FLIGHT"
+    assert v_det.gap_affected is False
+    assert (v_det.vanished_trade_shares, v_det.vanished_cancel_shares) == (5, 7)
+
+    # Client clock-skew UNKNOWN on a 100% gap-free tape must report gap_affected == False!
+    v_clock_skew = eng.evaluate(parse_attempt(order(t=1000, ack=1090)))
+    assert v_clock_skew.outcome_code == "UNKNOWN"
+    assert v_clock_skew.gap_affected is False
+
+    # 2. True L2 sequence gap (seq 2 -> 5 without recovery snapshot until t=1400): order spanning gap has gap_affected == True!
+    gapped_slug = "eth-updown-5m-1798415700"
+    gapped_tape = make_tape(
+        [
+            snap(0, seq=1),
+            event(1050, 2, prev=None, new=12),
+            event(1120, 5, prev=None, new=0),  # Dropped seq 3 & 4!
+            snap(1400, seq=5),
+        ],
+        meta=replace(clean_user_tape.meta, slug=gapped_slug, coin="ETH"),
+    )
+    eng_gap = ForensicsEngine(gapped_tape)
+    assert eng_gap.book.gaps == 1
+    v_gapped = eng_gap.evaluate(parse_attempt(order(t=1080, ack=1200)))
+    assert v_gapped.outcome_code == "UNKNOWN"
+    assert v_gapped.gap_affected is True
+
+    # 3. Verify Web API & CLI report surface `gap_affected` (1) vs total `unknown` (2) and `gap_affected_pct` (25.0% of 4 orders)
+    tapes_dir = tmp_path / "tapes"
+    write_tape(tapes_dir / clean_user_tape.meta.slug, clean_user_tape, write_cex=False)
+    write_tape(tapes_dir / gapped_slug, gapped_tape, write_cex=False)
+
+    batch_orders = [
+        order(attempt_id="O-DET", slug=clean_user_tape.meta.slug, t=1000, ack=1150),
+        order(attempt_id="O-FILL", slug=clean_user_tape.meta.slug, t=1000, ack=1050, status="FILLED", filled_size=10),
+        order(attempt_id="O-SKEW", slug=clean_user_tape.meta.slug, t=1000, ack=1090),
+        order(attempt_id="O-GAP", slug=gapped_slug, t=1080, ack=1200),
+    ]
+
+    from polymicro.io import LocalParquetAdapter
+
+    client = TestClient(create_app(LocalParquetAdapter(tapes_dir)))
+    res_web = client.post("/api/v1/analyze", json={"orders": batch_orders}).json()
+    assert res_web["summary"]["attempts"] == 4
+    assert res_web["summary"]["unknown"] == 2
+    assert res_web["summary"]["gap_affected"] == 1
+    assert res_web["summary"]["gap_affected_pct"] == 25.0
+
+    orders_jsonl = tmp_path / "batch.jsonl"
+    orders_jsonl.write_text("\n".join(__import__("json").dumps(o) for o in batch_orders) + "\n", encoding="utf-8")
+    out_html = tmp_path / "batch_report.html"
+    cli_sum = analyze(orders_jsonl, tapes_dir, out_html)
+    assert cli_sum["unknown"] == 2
+    assert cli_sum["gap_affected"] == 1
+    assert cli_sum["gap_affected_pct"] == 25.0
+    assert "Gap-affected: <b>1</b> (25.0%)" in out_html.read_text(encoding="utf-8")

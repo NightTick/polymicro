@@ -192,6 +192,7 @@ HTTP 接口 `orders[]` 数组元素与本地 `.csv` / `.jsonl` 文件共用同�
 | `ack_ts_ms` | `float64` | 是 | `1798425605890.4` | 客户端回执 Unix 毫秒时间戳。 |
 | `outcome_code` | `string` | 否 | `"CANCELED_BEFORE_SEND"` | 单一 MECE 物理归因状态码。 |
 | `certainty_grade` | `string` | 是 | `"DETERMINISTIC"` | 证据确定度等级：`DETERMINISTIC`（确定性核销）或 `QUEUE_INTERVAL`（聚合 L2 三轨队列区间）。 |
+| `gap_affected` | `boolean` | 否 | `false` | 订单观测/在途窗口是否跨越了未恢复的 L2 序号断层（用于将录制断号导致的 `UNKNOWN` 与完整盘口下的客户端时钟偏移分离）。 |
 | `book_depth_at_send` | `float64` | 是 | `0.0` | `send_ts_ms` 时刻限价内可成交对手深度（`TAKER`）或同价位前排挂单深度（`MAKER`），单位 `shares`。 |
 | `depletion_ts_ms` | `float64` | 是 | `1798425605794.83` | 限价内可成交深度跌破 `size` 的精确接收毫秒时间戳（仅消失类未成交吃单非空）。 |
 | `delta_vs_send_ms` | `float64` | 是 | `-21.57` | `depletion_ts_ms - send_ts_ms`（单位 `ms`；负数表示发单前已消失，正数表示在途消失）。 |

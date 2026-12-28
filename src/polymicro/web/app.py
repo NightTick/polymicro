@@ -289,6 +289,8 @@ def create_app(
                             "unfilled": matrices.total - filled_n - matrices.rejected,
                             "rejected": matrices.rejected,
                             "unknown": matrices.unknown,
+                            "gap_affected": matrices.gap_affected,
+                            "gap_affected_pct": matrices.gap_affected_pct,
                             "rounds": matrices.rounds,
                             "sequence_resets": matrices.gaps,
                             "prev_size_conflicts": matrices.conflicts,

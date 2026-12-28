@@ -34,7 +34,7 @@ MS = 1_000_000
 MAX_PRE_SEND_LOOKBACK_NS = 1_000 * MS
 OFFSETS = (-2, -1, 0, 1, 2)
 _MAX_I64 = 1 << 63
-_CACHE_MAGIC = b"PMENG01\x00"
+_CACHE_MAGIC = b"PMENG02\x00"
 _ARRAY_SIZES_OK = (
     sys.byteorder == "little"
     and array("q").itemsize == 8
@@ -258,7 +258,8 @@ class UnifiedBookReplayer:
 
     def _build(self, rows: Any, matcher: TradeMatcher) -> None:
         book: dict[int, float] = {}
-        seq = epoch = last_delta = None
+        seq = epoch = None
+        seq_seen: dict[int, tuple[float | None, float]] = {}
         watermark = 0
         complete = broken = False
         close_ms = self.meta.close_ts_ms
@@ -341,25 +342,43 @@ class UnifiedBookReplayer:
                     else:
                         require(isinstance(ep, str) and ep and number(cur, "seq", integer=True) >= 0, "sequence")
                         cur_int = int(cur)
-                    if typ == "DELTA":
+                    if typ == "SNAPSHOT":
+                        # Ignore delayed periodic WebSocket snapshots older than an already-complete contiguous sequence
+                        if complete and not broken and not gap and ep == epoch and seq is not None and cur_int < seq:
+                            continue
+                        if epoch is not None:
+                            gap |= ep != epoch or cur_int != seq
+                        seq_seen.clear()
+                    else:
                         k = level_fn(token, c_side[idx], c_px[idx])
                         new = size_fn(c_new[idx])
                         prev_raw = c_prev[idx]
                         if prev_raw is not None:
                             prev = size_fn(prev_raw)
-                        signature = (ep, cur_int, k, prev, new)
-                        if last_delta == signature and not gap:
-                            self.mirrors += 1
-                            continue
-                        last_delta = signature
-                    if epoch is not None:
-                        gap |= ep != epoch or cur_int != seq + (1 if typ == "DELTA" else 0)  # type: ignore[operator]
+                        if not gap and ep == epoch and cur_int == seq:
+                            prior = seq_seen.get(k)
+                            if prior is not None:
+                                if prior[1] == new and (prior[0] is None or prev is None or prior[0] == prev):
+                                    self.mirrors += 1
+                                    continue
+                                gap = True
+                                seq_seen.clear()
+                            else:
+                                # Distinct price level inside the same atomic (epoch, seq) WS batch
+                                seq_seen[k] = (prev, new)
+                        else:
+                            if epoch is not None:
+                                gap |= ep != epoch or cur_int != seq + 1  # type: ignore[operator]
+                            seq_seen.clear()
+                            if not gap:
+                                seq_seen[k] = (prev, new)
                     epoch, seq = ep, cur_int
                 if gap:
                     self.gaps += 1
                     broken = True
                     complete = False
                     book.clear()
+                    seq_seen.clear()
                     self.segments.append((t, (len(self.times), False)))
                     quote_fn(t)
                 if typ == "TICK_CHANGE":
@@ -381,7 +400,9 @@ class UnifiedBookReplayer:
                     complete = True
                 elif typ == "DELTA":
                     old_val = book.get(k, 0.0 if complete else None)
-                    if old_val is not None and prev is not None and not (-1e-8 <= old_val - prev <= 1e-8):
+                    if prev is None:
+                        prev = old_val
+                    elif old_val is not None and not (-1e-8 <= old_val - prev <= 1e-8):
                         self.conflicts += 1
                         prev = None
                     matched = 0.0
@@ -853,7 +874,11 @@ class ForensicsEngine:
             key = -key
         direction = 1 if (o.token_side == "UP") == (o.side == "BUY") else -1
         tick = at(b.ticks, send)
-        depth = b.depth(send, key, maker) if key % tick == 0 else None
+        valid_tick = key % tick == 0
+        seg_send = at(b.segments, send)
+        seg_end = at(b.segments, ack) if ack is not None else seg_send
+        tape_incomplete = (not seg_send[1]) or (seg_end != seg_send)
+        depth = b.depth(send, key, maker) if valid_tick else None
         code = o.status
         grade: str | None = "DETERMINISTIC"
         bounds = traded = vanish = cancel = matched = None
@@ -884,6 +909,11 @@ class ForensicsEngine:
             else:
                 code = "UNKNOWN"
                 grade = None
+
+        gap_affected = bool(
+            o.status != "REJECTED"
+            and (tape_incomplete or (code == "UNKNOWN" and valid_tick and depth is None))
+        )
 
         # Anchor L1 snapshot AND ExecutionFrictionMetrics to the exact same reference timestamp:
         # - Filled orders: at ACK (execution quote)
@@ -950,6 +980,7 @@ class ForensicsEngine:
         facts: dict[str, Any] = dict(
             outcome_code=code,
             certainty_grade=grade,
+            gap_affected=gap_affected,
             book_depth_at_send=round(depth, 4) if depth is not None else None,
             depletion_ts_ms=vanish / MS if vanish is not None else None,
             delta_vs_send_ms=delta_ms,

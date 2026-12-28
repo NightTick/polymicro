@@ -105,6 +105,7 @@ class OrderMicrostructureVerdict:
     vanished_trade_shares: float | None
     queue_ahead_bounds: tuple[float, float, float] | None
     volume_traded_at_price_while_resting: float | None
+    gap_affected: bool = False
     # 3. Reference L1 quote snapshot (at send_ts_ms for unfilled; at ack_ts_ms for filled) & friction
     filled_size: float | None = None
     cancel_share_pct: float | None = None
