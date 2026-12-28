@@ -6,7 +6,7 @@
 
 ## 概述与架构边界
 
-`polymicro` 面向 `5m / 15m` 二元预测市场（Polymarket CLOB），基于纳秒级接收时钟（`recv_ts_ns`）回放公开 L2 增量订单簿与逐笔成交，对客户端订单执行结果进行事后交易成本分析（Post-Trade Execution TCA）。
+`polymicro` 面向 5 分钟与 15 分钟二元预测市场（Polymarket CLOB），基于纳秒级接收时钟（`recv_ts_ns`）回放公开 L2 增量订单簿与逐笔成交，对客户端订单执行结果做离线交易成本与微观归因分析。
 
 - **单一计算内核**：命令行批处理（`polymicro analyze`）与本地交互服务（`polymicro serve`）调用同一个 Python `ForensicsEngine`，输出结构与数值 100% 一致。
 - **最小必选核与可选插件正交**：仅需 `round_meta`、`poly_deltas`、`poly_trades` 三张基础表即可独立完成全部订单簿归因；跨所毫秒级最优报价（`cex_ticks_ms`）与结算窗口逐秒基准流（`settlement_ticks_1s`）均为可选插件，未提供或关闭时自动隐藏对应字段。
@@ -213,7 +213,7 @@ HTTP 接口 `orders[]` 数组元素与本地 `.csv` / `.jsonl` 文件共用同�
 | `dynamic_fee_per_share_c` | `float64` | 是 | `1.2255` | 该委托限价对应的每股动态吃单手续费（美分 `¢`；`MAKER` 恒为 `0.0`）。 |
 | `offset_depth_shares` | `object` | 否 | `{"-1": 0, "0": 0, "1": 0, "2": 421}` | `TAKER` 在 `send_ts_ms` 若将限价偏移 `{-2, -1, 0, +1, +2}` 个 tick 时的瞬时可见可成交股数。 |
 | `event_ts_ms` / `event_basis` | `float64/str` | 是 | `1798425605794.83` / `"DEPLETION"` | Markout 起算时间戳与基准（成交单为 `ACK`，消失单为 `DEPLETION`，其余为 `SEND`）。 |
-| `mid_at_event_c` | `float64` | 是 | `58.0` | `event_ts_ms` 时刻目标合约（`UP` 或 `DOWN`）算术中间价（美分 `¢`）。 |
+| `mid_at_event_c` | `float64` | 是 | `56.5` | `event_ts_ms` 时刻目标合约（`UP` 或 `DOWN`）算术中间价（美分 `¢`）。 |
 | `volatility_bps` | `float64` | 是 | `42.15` | 发单前 `60s` 逐秒中间价对数收益标准差（基点 `bps`；开盘不足 `60s` 时为 `null`）。 |
 | `markout_100ms_c` .. `markout_30s_c` | `float64` | 是 | `3.0` / `5.0` / `-3.0` / `23.0` | 自 `event_ts_ms` 起 `+100ms`、`+500ms`、`+1s`、`+5s`、`+30s` 沿持仓方向的中间价变化（美分 `¢`）。 |
 | `directional_win` | `boolean` | 是 | `true` | 订单意图持仓方向是否与该场次最终结算结果一致。 |
@@ -262,12 +262,12 @@ HTTP 接口 `orders[]` 数组元素与本地 `.csv` / `.jsonl` 文件共用同�
   "dynamic_fee_per_share_c": 1.2255,
   "event_ts_ms": 1798425605794.8298,
   "event_basis": "DEPLETION",
-  "mid_at_event_c": 58.0,
-  "markout_100ms_c": 1.5,
-  "markout_500ms_c": 5.5,
-  "markout_1s_c": 3.5,
-  "markout_5s_c": -4.5,
-  "markout_30s_c": 21.5,
+  "mid_at_event_c": 56.5,
+  "markout_100ms_c": 3.0,
+  "markout_500ms_c": 7.0,
+  "markout_1s_c": 5.0,
+  "markout_5s_c": -3.0,
+  "markout_30s_c": 23.0,
   "directional_win": true,
   "settlement_pnl_per_share_gross_c": null,
   "settlement_pnl_per_share_net_c": null
@@ -288,12 +288,77 @@ HTTP 接口 `orders[]` 数组元素与本地 `.csv` / `.jsonl` 文件共用同�
 
 ### 本地 Parquet 行情存储规范 (`<tape_dir>/<slug>/`)
 
-每个场次对应 `<tape_dir>/<slug>/` 下的一个独立目录，包含 3 张必选核心表与 2 张可选插件表：
+每个场次对应 `<tape_dir>/<slug>/` 下的一个独立目录，包含 3 张必选核心表与 2 张可选插件表。
 
-| 文件名 | 属性 | 主键 / 排序约束 | 核心列摘要 |
+#### 1. `round_meta.parquet`（必选 · 单行）
+
+| 列名 | 类型 | 必填 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `round_meta.parquet` | 必选（单行） | `slug` | `slug`, `condition_id`, `coin`, `period`, `open_ts_ms`, `close_ts_ms`, `token_up_id`, `token_down_id`, `fee_rate_bps`, `fee_exponent`, `initial_tick_size`, `settlement_outcome` |
-| `poly_deltas.parquet` | 必选 | 原生账本依赖序 | `event_type` (`SNAPSHOT`/`DELTA`/`BBO`/`TICK_CHANGE`), `exchange_ts_ms`, `recv_ts_ns`, `token_side`, `epoch`, `seq`, `side`, `price`, `prev_size`, `new_size` |
-| `poly_trades.parquet` | 必选（可空表） | `recv_ts_ns` 升序 | `recv_ts_ns`, `exchange_ts_ms`, `token_side`, `taker_side`, `price`, `size` |
-| `cex_ticks_ms.parquet` | 可选插件 | 按 `venue` 内 `recv_ts_ns` 升序 | `venue` (`BN_PERP`/`BN_SPOT`/`CB_SPOT`/`OKX_SWAP`), `kind`, `recv_ts_ns`, `exchange_ts_ms`, `bid_px`, `ask_px` |
-| `settlement_ticks_1s.parquet` | 可选插件 | `ts_s` 升序 | `ts_s`, `recv_ts_ns`, `reference_price`, `window_avg_price`, `is_carried_forward` |
+| `slug` | `string` | 是 | 场次标识，格式为 `<coin>-updown-<5m\|15m>-<open_unix_s>`（如 `btc-updown-5m-1798425600`）。 |
+| `condition_id` | `string` | 是 | 非空市场条件标识。 |
+| `coin` | `string` | 是 | 大写标的资产代码，与 `slug` 前缀一致（`BTC`、`ETH`、`SOL` 等）。 |
+| `period` | `string` | 是 | `"5m"` 或 `"15m"`。 |
+| `open_ts_ms` | `int64` | 是 | 场次开盘 Unix 毫秒时间戳（`open_unix_s * 1000`）。 |
+| `close_ts_ms` | `int64` | 是 | 场次收盘 Unix 毫秒时间戳（`open_ts_ms + 300_000` 或 `900_000`）。 |
+| `token_up_id` | `string` | 是 | `UP` 方向合约资产 ID。 |
+| `token_down_id` | `string` | 是 | `DOWN` 方向合约资产 ID（须与 `token_up_id` 不同）。 |
+| `fee_rate_bps` | `int64` | 是 | 基础吃单费率基点（例如 `rate=0.05` 记为 `500`）。 |
+| `fee_exponent` | `int64` | 是 | 动态费率指数（`>= 0`，例如 `rate * p * (1 - p)` 记为 `1`）。 |
+| `initial_tick_size` | `float64` | 是 | 开盘初始最小报价步长（`0.01` 或 `0.001`）。 |
+| `settlement_outcome` | `int64` | 可选 | `1` 表示 `UP` 胜出，`0` 表示 `DOWN` 胜出，未结算填 `null`。 |
+| `settlement_anchor_price` | `float64` | 可选 | 开盘结算基准锚点价（`> 0`，仅在提供 `settlement_ticks_1s` 时使用）。 |
+| `settlement_window_s` | `int64` | 可选 | 尾盘结算均价统计窗口秒数（默认 `60`）。 |
+
+#### 2. `poly_deltas.parquet`（必选 · 原生账本依赖序）
+
+| 列名 | 类型 | 必填 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `event_type` | `string` | 是 | `"SNAPSHOT"`、`"DELTA"`、`"BBO"` 或 `"TICK_CHANGE"`。 |
+| `exchange_ts_ms` | `int64` | 是 | 交易所事件 Unix 毫秒时间戳。 |
+| `recv_ts_ns` | `int64` | 是 | 采集端接收 Unix 纳秒时间戳。 |
+| `token_side` | `string` | 是 | `"UP"` 或 `"DOWN"`。 |
+| `epoch` | `string` | SNAPSHOT/DELTA | CLOB 序号周期标识。 |
+| `seq` | `int64` | SNAPSHOT/DELTA | 同一 `epoch` 内连续递增序号。 |
+| `side` | `string` | DELTA | `"BUY"` / `"BID"` 或 `"SELL"` / `"ASK"`。 |
+| `price` | `float64` | DELTA | 报价档位，取值 `(0, 1)`。 |
+| `prev_size` | `float64` | DELTA（可选） | 变更前挂单股数（与内存账本冲突时计入 `conflicts` 质量统计）。 |
+| `new_size` | `float64` | DELTA | 变更后挂单股数（`>= 0`）。 |
+| `bid_prices` / `bid_sizes` | `list<float64>` | SNAPSHOT | 全量买盘价格数组与股数数组。 |
+| `ask_prices` / `ask_sizes` | `list<float64>` | SNAPSHOT | 全量卖盘价格数组与股数数组。 |
+| `best_bid` / `best_ask` | `float64` | 可选 | 最优买一与卖一报价，取值 `(0, 1)`。 |
+| `bid_sz_1` / `ask_sz_1` | `float64` | 可选 | 最优买一与卖一挂单股数（完整快照缺省时由全档数组自动推导）。 |
+| `tick_size` | `float64` | TICK_CHANGE | 更新后的最小报价步长（如 `0.001`）。 |
+| `gap_reset` | `bool` | 可选 | 显式断序重置标记（`true` 时清空账本等待下一帧 `SNAPSHOT`）。 |
+
+#### 3. `poly_trades.parquet`（必选 · 允许 0 行空表，按 `recv_ts_ns` 升序）
+
+| 列名 | 类型 | 必填 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `recv_ts_ns` | `int64` | 是 | 采集端接收 Unix 纳秒时间戳。 |
+| `exchange_ts_ms` | `int64` | 是 | 交易所撮合成交 Unix 毫秒时间戳。 |
+| `token_side` | `string` | 是 | `"UP"` 或 `"DOWN"`。 |
+| `taker_side` | `string` | 是 | 主动吃单方向：`"BUY"` 或 `"SELL"`。 |
+| `price` | `float64` | 是 | 成交价格，取值 `(0, 1)`。 |
+| `size` | `float64` | 是 | 成交股数（`> 0`）。 |
+
+#### 4. `cex_ticks_ms.parquet`（可选插件 · 按 `venue` 内 `recv_ts_ns` 升序）
+
+| 列名 | 类型 | 必填 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `venue` | `string` | 是 | `"BN_PERP"`、`"BN_SPOT"`、`"CB_SPOT"` 或 `"OKX_SWAP"`。 |
+| `kind` | `string` | 是 | `"BBO"`、`"BBO_TRADE"` 或 `"TRADE"`。 |
+| `recv_ts_ns` | `int64` | 是 | 采集端单调接收 Unix 纳秒时间戳。 |
+| `exchange_ts_ms` | `int64` | 可选 | 外盘事件 Unix 毫秒时间戳（`null` 时不计算跨所线路延迟）。 |
+| `bid_px` / `ask_px` | `float64` | BBO | 最优买一价与最优卖一价（`0 < bid_px <= ask_px`）。 |
+
+#### 5. `settlement_ticks_1s.parquet`（可选插件 · 按 `ts_s` 升序）
+
+仅对落在尾盘结算窗口 `(close_ts_ms - settlement_window_s * 1000, close_ts_ms]` 内的订单计算；窗口外订单不输出任何尾盘结算字段或提示文案。
+
+| 列名 | 类型 | 必填 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `ts_s` | `int64` | 是 | 观测整秒 Unix 时间戳。 |
+| `recv_ts_ns` | `int64` | 是 | 接收 Unix 纳秒时间戳（防未来函数越界读取）。 |
+| `reference_price` | `float64` | 可选 | 该秒标的参考现价（`> 0`）。 |
+| `window_avg_price` | `float64` | 可选 | 该秒对应的滚动结算窗口均价（`> 0`）。 |
+| `is_carried_forward` | `bool` | 可选 | 前向填充行标记（`true` 时自动跳过）。 |

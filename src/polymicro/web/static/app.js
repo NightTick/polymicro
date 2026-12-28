@@ -1162,6 +1162,9 @@ curl -sS -X POST http://127.0.0.1:18920/api/v1/analyze \\
       loadedRounds = data.rounds || [];
       samplePresets = data.presets || { taker: [], maker: [] };
       const params = new URLSearchParams(window.location.search);
+      if (params.get("lang") === "en" || params.get("lang") === "zh") {
+        lang = params.get("lang");
+      }
       const hashView = window.location.hash === "#docs" ? "docs" : "workbench";
       syncStaticLabels();
       if (hashView === "docs") {
