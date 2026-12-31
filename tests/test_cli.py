@@ -52,7 +52,7 @@ def test_builtin_london_examples_end_to_end(tmp_path):
 
     out_t = tmp_path / "taker_report.html"
     s_t = analyze(ex_taker, ex_tapes, out_t)
-    assert s_t["attempts"] == 4 and s_t["gaps"] == 0 and s_t["conflicts"] == 0
+    assert s_t["attempts"] == 5 and s_t["gaps"] == 0 and s_t["conflicts"] == 0
 
     out_m = tmp_path / "maker_report.html"
     s_m = analyze(ex_maker, ex_tapes, out_m, include_cex=False)
@@ -126,3 +126,55 @@ def test_ambiguous_multi_asset_window_resolved_by_asset_column(tmp_path, tape):
     disambig.write_text(json.dumps(order(asset="ETH", window="5m")) + "\n", encoding="utf-8")
     res = analyze(disambig, tmp_path, tmp_path / "out.html")
     assert res["attempts"] == 1
+
+
+def test_cli_non_btc_coins_json_array_and_fail_closed_inputs(tmp_path, tape):
+    tapes_dir = tmp_path / "tapes"
+    for coin in ("XRP", "BNB", "DOGE", "HYPE"):
+        c_slug = f"{coin.lower()}-updown-5m-1798415700"
+        c_tape = replace(tape, meta=replace(tape.meta, slug=c_slug, coin=coin), cex_ticks_ms=())
+        write_tape(tapes_dir / c_slug, c_tape, write_cex=False)
+
+    # JSON array file with 10-digit Unix seconds, ISO UTC, relative +ms ack, and all 4 non-BTC/ETH/SOL coins
+    sec_send = (tape.meta.open_ts_ms + 1000) / 1000.0
+    sec_ack = (tape.meta.open_ts_ms + 1100) / 1000.0
+    orders_json = tmp_path / "four_coins.json"
+    orders_json.write_text(
+        json.dumps(
+            [
+                order(attempt_id="O-XRP", asset="XRP", window="5m", send_ts_ms=sec_send, ack_ts_ms=sec_ack),
+                order(attempt_id="O-BNB", asset="BNB", window="5m", send_ts_ms="2026-12-27 23:55:01.000 UTC", ack_ts_ms="+100"),
+                order(attempt_id="O-DOGE", slug="doge-updown-5m-1798415700"),
+                order(attempt_id="O-HYPE", asset="HYPE", window="5m", send_ts_ms="2026-12-27T23:55:01.000+00:00", ack_ts_ms="+100ms"),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    out_pq = tmp_path / "four_coins.parquet"
+    res = analyze(orders_json, tapes_dir, out_pq)
+    assert res["attempts"] == 4 and res["rounds"] == 4
+
+    # Empty JSON array [] fails closed cleanly
+    empty_json = tmp_path / "empty.json"
+    empty_json.write_text("[]", encoding="utf-8")
+    with pytest.raises(DataError):
+        analyze(empty_json, tapes_dir, tmp_path / "empty.html")
+
+    # CSV with trailing blank Excel row ",,,,,,,,,," succeeds, while invalid outcome "NO" fails closed
+    csv_trailing = tmp_path / "trailing.csv"
+    csv_trailing.write_text(
+        "order_id,asset,window,send_ts_ms,ack_ts_ms,type,side,outcome,limit_price,shares,status\n"
+        f"O-XRP-CSV,XRP,5m,{sec_send},+100,TAKER,BUY,UP,0.52,10,KILLED\n"
+        ",,,,,,,,,,\n",
+        encoding="utf-8",
+    )
+    assert analyze(csv_trailing, tapes_dir, tmp_path / "trailing.html")["attempts"] == 1
+
+    csv_bad = tmp_path / "bad_outcome.csv"
+    csv_bad.write_text(
+        "order_id,asset,window,send_ts_ms,ack_ts_ms,type,side,outcome,limit_price,shares,status\n"
+        f"O-BAD,XRP,5m,{sec_send},+100,TAKER,BUY,NO,0.52,10,KILLED\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DataError, match="line 2"):
+        analyze(csv_bad, tapes_dir, tmp_path / "bad.html")

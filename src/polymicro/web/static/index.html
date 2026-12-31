@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="google" content="notranslate" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PolyMicro — Order Execution Inspector</title>
+  <title>PolyMicro · Order Execution Inspector</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2309090b'/><path d='M8.5 21.5V10.5L16 17l7.5-6.5v11' stroke='%23ffffff' stroke-width='2.3' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
@@ -61,6 +61,10 @@
               <option value="BTC" selected>BTC</option>
               <option value="ETH">ETH</option>
               <option value="SOL">SOL</option>
+              <option value="XRP">XRP</option>
+              <option value="BNB">BNB</option>
+              <option value="DOGE">DOGE</option>
+              <option value="HYPE">HYPE</option>
             </select>
           </div>
 
@@ -125,11 +129,12 @@
             <button type="button" class="btn-outline" id="btnOpenBatchModal">批量导入</button>
             <select id="selPreset" class="inp-ctrl preset-sel" aria-label="Preset Examples">
               <option value="" id="optPresetPlaceholder">示例数据...</option>
+              <option value="s_cex" id="optCexCancel">示例：跨所跳价撤单</option>
               <option value="s_inflight" id="optInFlight" selected>示例：在途被撤单</option>
               <option value="s_presend" id="optPreSend">示例：发单前已撤</option>
               <option value="s_sweep" id="optSweep">示例：在途被抢单</option>
               <option value="s_filled" id="optFilled">示例：正常成交单</option>
-              <option value="b_taker" id="optBatchTaker">示例：批量吃单 (4 笔)</option>
+              <option value="b_taker" id="optBatchTaker">示例：批量吃单 (5 笔)</option>
               <option value="b_maker" id="optBatchMaker">示例：批量挂单 (3 笔)</option>
             </select>
           </div>

@@ -103,7 +103,7 @@ def test_remote_tape_adapter_caches_locally_and_preserves_order_privacy(tmp_path
             api_key="pm_trial_secret123",
             cache_dir=cache_dir,
         )
-        assert res["attempts"] == 4 and res["rounds"] == 2 and out_html.is_file()
+        assert res["attempts"] == 5 and res["rounds"] == 2 and out_html.is_file()
         assert len(calls) == 2
 
         # 4. Second run hits 100% local disk cache (0 network calls!)

@@ -163,16 +163,15 @@ def _resolve_slug(
     if len(matches) == 1:
         return matches[0]
     require(len(matches) == 0, "market resolution")
-    c = (coin or "BTC").lower()
-    p = (period or "5m").lower()
-    if p in ("5m", "15m"):
-        step_s = int(p[:-1]) * 60
-        slot_s = int(send_ts_ms // 1000) // step_s * step_s
-        derived = f"{c}-updown-{p}-{slot_s}"
-        slug_parts(derived)
-        return derived
-    require(False, "market resolution")
-    return ""
+    require(bool(coin) and period in ("5m", "15m"), "market resolution")
+    assert coin is not None and period is not None
+    c = coin.lower()
+    p = period.lower()
+    step_s = int(p[:-1]) * 60
+    slot_s = int(send_ts_ms // 1000) // step_s * step_s
+    derived = f"{c}-updown-{p}-{slot_s}"
+    slug_parts(derived)
+    return derived
 
 
 def _load_sample_csv(path: Path) -> list[dict[str, Any]]:
@@ -295,6 +294,7 @@ def create_app(
                             "sequence_resets": matrices.gaps,
                             "prev_size_conflicts": matrices.conflicts,
                             "has_cex": any_cex,
+                            "cex_tape_loaded": any(bool(r["venues"]) for r in seen_rounds.values()),
                             "has_settlement_window": any_settle,
                         },
                         "rounds": seen_rounds,

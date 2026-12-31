@@ -5,13 +5,15 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
+import re
 import sqlite3
 import tempfile
 from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import asdict
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,23 +34,70 @@ RESERVED_PARQUET_STEMS = {
 }
 
 
+_ASSET_RE = re.compile(r"^[A-Z0-9]{1,16}$")
+_NUM_RE = re.compile(r"^[+\-]?\d+(?:\.\d+)?$")
+_REL_PLUS_RE = re.compile(r"^\+(\d+(?:\.\d+)?)\s*(?:ms)?$", re.IGNORECASE)
+_ISO_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T\s]+(\d{2}:\d{2}:\d{2})(?:\.(\d+))?\s*(Z|UTC|[+\-]\d{2}:?\d{2}|[+\-]\d{2})?$",
+    re.IGNORECASE,
+)
+
+
+def _parse_timestamp_ms(val: Any, field: str) -> float:
+    require(not isinstance(val, bool), field)
+    if isinstance(val, (int, float)):
+        f = float(val)
+        require(math.isfinite(f), field)
+        if 1_000_000_000.0 <= f < 100_000_000_000.0:
+            f = round(f * 1000.0, 4)
+        return f
+    if isinstance(val, str):
+        s = val.strip()
+        require(bool(s), field)
+        if _NUM_RE.fullmatch(s):
+            f = float(s)
+            require(math.isfinite(f), field)
+            if 1_000_000_000.0 <= f < 100_000_000_000.0:
+                f = round(f * 1000.0, 4)
+            return f
+        m = _ISO_TS_RE.fullmatch(s)
+        if m:
+            date_part, hms_part, frac_part, tz_raw = m.groups()
+            tz_s = (tz_raw or "Z").upper()
+            if tz_s in ("Z", "UTC"):
+                tz_info = UTC
+            else:
+                raw_off = tz_s.replace(":", "")
+                if len(raw_off) == 3:
+                    raw_off += "00"
+                sign = -1 if raw_off[0] == "-" else 1
+                hh, mm = int(raw_off[1:3]), int(raw_off[3:5])
+                require(hh <= 23 and mm <= 59, field)
+                tz_info = timezone(timedelta(minutes=sign * (hh * 60 + mm)))
+            dt = datetime.fromisoformat(f"{date_part}T{hms_part}").replace(tzinfo=tz_info)
+            sec_ms = dt.timestamp() * 1000.0
+            frac_ms = float("0." + frac_part) * 1000.0 if frac_part else 0.0
+            return round(sec_ms + frac_ms, 4)
+    raise DataError(f"invalid {field}")
+
+
 def normalize_order_dict(raw: dict[str, Any], line: int = 1) -> tuple[str | None, str | None, str | None, OrderAttemptInput]:
     """Normalize canonical JSON or trader CSV fields into a strict OrderAttemptInput."""
     require(isinstance(raw, dict), "order")
-    row = {str(k).strip(): v for k, v in raw.items() if v not in ("", None)}
+    row = {str(k).strip(): v for k, v in raw.items() if v is not None and (not isinstance(v, str) or v.strip() != "")}
 
     canonical: dict[str, Any] = {}
-    aid = row.get("attempt_id") or row.get("order_id")
+    aid = row.get("attempt_id") if "attempt_id" in row else row.get("order_id")
     if aid is not None:
-        canonical["attempt_id"] = str(aid)
+        canonical["attempt_id"] = str(aid).strip()
 
-    role = row.get("role") or row.get("type") or row.get("order_type")
+    role = row.get("role") if "role" in row else (row.get("type") if "type" in row else row.get("order_type"))
     if isinstance(role, str):
         canonical["role"] = role.strip().upper()
     else:
         canonical["role"] = role
 
-    tok = row.get("token_side") or row.get("outcome") or row.get("token")
+    tok = row.get("token_side") if "token_side" in row else (row.get("outcome") if "outcome" in row else row.get("token"))
     if isinstance(tok, str):
         canonical["token_side"] = tok.strip().upper()
     else:
@@ -63,13 +112,26 @@ def normalize_order_dict(raw: dict[str, Any], line: int = 1) -> tuple[str | None
     st = row.get("status")
     if isinstance(st, str):
         st_up = st.strip().upper()
-        canonical["status"] = "UNFILLED" if st_up == "CANCELED" else st_up
+        canonical["status"] = "UNFILLED" if st_up in ("CANCELED", "CANCELLED") else st_up
     else:
         canonical["status"] = st
 
+    if "send_ts_ms" in row:
+        send_ms = _parse_timestamp_ms(row["send_ts_ms"], "send_ts_ms")
+        require(send_ms >= 1_000_000_000_000.0, "send_ts_ms")
+        canonical["send_ts_ms"] = send_ms
+
+    if "ack_ts_ms" in row:
+        ack_val = row["ack_ts_ms"]
+        rel_m = _REL_PLUS_RE.fullmatch(ack_val.strip()) if isinstance(ack_val, str) else None
+        if rel_m and "send_ts_ms" in canonical:
+            off_ms = float(rel_m.group(1))
+            require(math.isfinite(off_ms) and 0.0 <= off_ms < 3_600_000.0, "ack_ts_ms")
+            canonical["ack_ts_ms"] = round(canonical["send_ts_ms"] + off_ms, 4)
+        else:
+            canonical["ack_ts_ms"] = _parse_timestamp_ms(ack_val, "ack_ts_ms")
+
     for num_src, num_dst in (
-        ("send_ts_ms", "send_ts_ms"),
-        ("ack_ts_ms", "ack_ts_ms"),
         ("limit_price", "limit_price"),
         ("size", "size"),
         ("shares", "size"),
@@ -77,41 +139,73 @@ def normalize_order_dict(raw: dict[str, Any], line: int = 1) -> tuple[str | None
     ):
         if num_src in row and num_dst not in canonical:
             val = row[num_src]
-            canonical[num_dst] = float(val) if isinstance(val, str) else val
+            require(not isinstance(val, bool), num_dst)
+            canonical[num_dst] = float(val.strip()) if isinstance(val, str) else val
 
     if "limit_price" not in canonical and "limit_price_c" in row:
-        val_c = float(row["limit_price_c"])
+        raw_c = row["limit_price_c"]
+        require(not isinstance(raw_c, bool), "limit_price_c")
+        val_c = float(raw_c.strip()) if isinstance(raw_c, str) else float(raw_c)
         canonical["limit_price"] = round(val_c / 100.0, 4)
 
     order = parse_attempt(canonical, line)
-    slug = str(row["slug"]).strip() if "slug" in row else None
-    if slug is not None:
-        slug_parts(slug)
+    slug = str(row["slug"]).strip().lower() if "slug" in row else None
     coin = str(row["asset"] if "asset" in row else row.get("coin", "")).strip().upper() or None
     period = str(row["window"] if "window" in row else row.get("period", "")).strip().lower() or None
+    if coin is not None:
+        require(bool(_ASSET_RE.fullmatch(coin)), "asset")
+    if period is not None:
+        require(period in ("5m", "15m"), "window")
+    if slug is not None:
+        s_coin, s_period, _ = slug_parts(slug)
+        if coin is not None:
+            require(coin == s_coin, "slug/asset mismatch")
+        if period is not None:
+            require(period == s_period, "slug/window mismatch")
     return slug, coin, period, order
 
 
 def orders_from_file(path: Path) -> Iterable[tuple[str | None, str | None, str | None, OrderAttemptInput]]:
     with path.open(encoding="utf-8-sig", newline="") as src:
-        csv_mode = path.suffix.lower() == ".csv"
-        it: Iterable[Any] = csv.DictReader(src) if csv_mode else src
-        for line, value in enumerate(it, 2 if csv_mode else 1):
-            try:
-                if csv_mode:
-                    assert isinstance(it, csv.DictReader)
+        suffix = path.suffix.lower()
+        if suffix == ".csv":
+            reader = csv.DictReader(src)
+            require(reader.fieldnames is not None and any(h.strip() for h in reader.fieldnames), "CSV header")
+            for line, value in enumerate(reader, 2):
+                try:
+                    if all(v is None or (isinstance(v, str) and v.strip() == "") for k, v in value.items() if k is not None):
+                        if None not in value or all(str(x).strip() == "" for x in (value[None] or [])):
+                            continue
                     require(
-                        None not in value and it.fieldnames is not None and len(value) == len(it.fieldnames),
+                        None not in value and reader.fieldnames is not None and len(value) == len(reader.fieldnames),
                         "CSV columns",
                     )
-                    raw = value
-                else:
-                    if not value.strip():
-                        continue
-                    raw = json.loads(value)
-                yield normalize_order_dict(raw, line)
-            except (ValueError, TypeError, KeyError, OverflowError) as exc:
-                raise DataError(f"invalid order at line {line}") from exc
+                    yield normalize_order_dict(value, line)
+                except (ValueError, TypeError, KeyError, OverflowError) as exc:
+                    raise DataError(f"invalid order at line {line}") from exc
+        elif suffix == ".json":
+            try:
+                payload = json.load(src)
+            except (ValueError, TypeError, RecursionError) as exc:
+                raise DataError("invalid JSON orders payload") from exc
+            items = payload.get("orders") if isinstance(payload, dict) and "orders" in payload else payload
+            if isinstance(items, dict):
+                items = [items]
+            require(isinstance(items, list) and len(items) > 0, "empty orders")
+            for line, raw in enumerate(items, 1):
+                try:
+                    yield normalize_order_dict(raw, line)
+                except (ValueError, TypeError, KeyError, OverflowError) as exc:
+                    raise DataError(f"invalid order at line {line}") from exc
+        else:
+            for line, text_line in enumerate(src, 1):
+                if not text_line.strip():
+                    continue
+                try:
+                    raw = json.loads(text_line)
+                    yield normalize_order_dict(raw, line)
+                except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
+                    raise DataError(f"invalid order at line {line}") from exc
 
 
 def catalog(db: sqlite3.Connection, root: Path) -> None:
@@ -300,7 +394,7 @@ def main() -> None:
     sub = parser.add_subparsers(dest="command", required=True)
 
     cmd_analyze = sub.add_parser("analyze", help="Run local streaming TCA report over local or authenticated remote tapes")
-    cmd_analyze.add_argument("--orders", type=Path, required=True, help="Order attempts (.csv or .jsonl) — never uploaded")
+    cmd_analyze.add_argument("--orders", type=Path, required=True, help="Order attempts (.csv or .jsonl), never uploaded")
     cmd_analyze.add_argument("--tape-dir", type=Path, default=None, help="Local directory of round Parquet tapes")
     cmd_analyze.add_argument(
         "--tape-url",

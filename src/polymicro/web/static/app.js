@@ -1,4 +1,4 @@
-/* PolyMicro — Unified Single-Sheet Order Inspector & API Documentation.
+/* PolyMicro · Unified Single-Sheet Order Inspector & API Documentation.
    - Single cohesive architectural sheet:
      1) Top single-row Order Query Bar + "Batch Import" Modal Popup
      2) Clean Orders Table Band (shown seamlessly when >= 2 orders are diagnosed)
@@ -116,14 +116,37 @@
   /* =========================================================
      INPUT PARSING & SERIALIZATION
      ========================================================= */
+  const ASSET_RE = /^[A-Z0-9]{1,16}$/;
+  const SLUG_RE = /^([a-z0-9]{1,16})-updown-(5m|15m)-(\d{10})$/i;
+
+  function rowErr(idx, zhMsg, enMsg) {
+    return new Error(lang === "zh" ? `第 ${idx} 条订单${zhMsg}` : `Row ${idx}: ${enMsg}`);
+  }
+
   function parseTimestampInput(raw) {
-    const s = String(raw ?? "").trim();
+    if (raw === null || raw === undefined || typeof raw === "boolean") return NaN;
+    const s = String(raw).trim();
     if (!s) return NaN;
-    if (/^\d{12,13}(\.\d+)?$/.test(s)) return Number(s);
-    const iso = s.match(/^(\d{4}-\d{2}-\d{2})[T\s]+(\d{2}:\d{2}:\d{2}(?:\.\d+)?)Z?$/i);
+    if (/^\d+(\.\d+)?$/.test(s)) {
+      const num = Number(s);
+      if (!Number.isFinite(num)) return NaN;
+      if (num >= 1e9 && num < 1e11) return +(num * 1000).toFixed(4);
+      if (num >= 1e11 && num < 1e13) return num;
+      return NaN;
+    }
+    const iso = s.match(
+      /^(\d{4}-\d{2}-\d{2})[T\s]+(\d{2}:\d{2}:\d{2})(?:\.(\d+))?\s*(Z|UTC|[+\-]\d{2}:?\d{2}|[+\-]\d{2})?$/i
+    );
     if (iso) {
-      const t = Date.parse(`${iso[1]}T${iso[2]}Z`);
-      if (Number.isFinite(t)) return t;
+      let tz = (iso[4] || "Z").toUpperCase();
+      if (tz === "UTC") tz = "Z";
+      else if (/^[+\-]\d{2}$/.test(tz)) tz = `${tz}:00`;
+      else if (/^[+\-]\d{4}$/.test(tz)) tz = `${tz.slice(0, 3)}:${tz.slice(3)}`;
+      const secMs = Date.parse(`${iso[1]}T${iso[2]}${tz}`);
+      if (Number.isFinite(secMs)) {
+        const fracMs = iso[3] ? Number("0." + iso[3]) * 1000 : 0;
+        return +(secMs + fracMs).toFixed(4);
+      }
     }
     const hm = s.match(/^(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$/);
     if (hm) {
@@ -131,72 +154,200 @@
       const base = new Date(`${baseDate}T00:00:00Z`);
       base.setUTCHours(Number(hm[1]), Number(hm[2]), Number(hm[3]), 0);
       const frac = hm[4] ? Number("0." + hm[4]) * 1000 : 0;
-      return +(base.getTime() + frac).toFixed(1);
+      return +(base.getTime() + frac).toFixed(4);
     }
     return NaN;
   }
 
   function parseAckInput(rawAck, sendMs) {
-    const s = String(rawAck ?? "").trim();
+    if (rawAck === null || rawAck === undefined || typeof rawAck === "boolean") return null;
+    const s = String(rawAck).trim();
     if (!s) return null;
-    if (/^\+\d+(\.\d+)?$/.test(s) && Number.isFinite(sendMs)) {
-      return +(sendMs + Number(s.slice(1))).toFixed(1);
+    const relPlus = s.match(/^\+(\d+(?:\.\d+)?)\s*(?:ms)?$/i);
+    if (relPlus) {
+      const off = Number(relPlus[1]);
+      if (!Number.isFinite(sendMs) || !Number.isFinite(off) || off < 0 || off >= 3600000) return NaN;
+      return +(sendMs + off).toFixed(4);
     }
     const parsed = parseTimestampInput(s);
     if (Number.isFinite(parsed)) return parsed;
-    if (/^\d{1,5}(\.\d+)?$/.test(s) && Number.isFinite(sendMs)) {
-      return +(sendMs + Number(s)).toFixed(1);
+    const relBare = s.match(/^(\d+(?:\.\d+)?)\s*(?:ms)?$/i);
+    if (relBare) {
+      const off = Number(relBare[1]);
+      if (Number.isFinite(sendMs) && Number.isFinite(off) && off >= 0 && off < 600000) {
+        return +(sendMs + off).toFixed(4);
+      }
     }
     return NaN;
   }
 
-  function normalizeOrderObj(raw, idx = 1) {
-    let asset = String(raw.asset || raw.coin || "BTC").toUpperCase();
-    let win = String(raw.window || raw.period || "5m").toLowerCase();
-    if (raw.slug && typeof raw.slug === "string") {
-      const m = raw.slug.match(/^([a-z0-9]+)-updown-(5m|15m)-\d+$/i);
-      if (m) {
-        asset = m[1].toUpperCase();
-        win = m[2].toLowerCase();
-      }
+  function slugMatchesSelection(slug, asset, win, sendMs) {
+    if (!slug || typeof slug !== "string") return false;
+    const m = slug.trim().match(SLUG_RE);
+    if (!m) return false;
+    const sAsset = m[1].toUpperCase();
+    const sWin = m[2].toLowerCase();
+    const slotS = Number(m[3]);
+    if (sAsset !== String(asset || "").trim().toUpperCase()) return false;
+    if (sWin !== String(win || "").trim().toLowerCase()) return false;
+    if (Number.isFinite(sendMs)) {
+      const stepS = sWin === "15m" ? 900 : 300;
+      const expectedSlot = Math.floor(sendMs / 1000 / stepS) * stepS;
+      if (expectedSlot !== slotS) return false;
     }
-    let px = Number(raw.limit_price);
-    if (Number.isFinite(px) && px > 1 && px < 100) px = +(px / 100).toFixed(4);
-    const stRaw = String(raw.status || "KILLED").toUpperCase();
-    const st = stRaw === "CANCELED" ? "UNFILLED" : stRaw;
-
-    return {
-      order_id: String(raw.order_id || raw.attempt_id || `ORD-${idx}`).trim(),
-      slug: raw.slug ? String(raw.slug).trim() : undefined,
-      asset: ["BTC", "ETH", "SOL"].includes(asset) ? asset : "BTC",
-      window: win === "15m" ? "15m" : "5m",
-      type: String(raw.type || raw.role || "TAKER").toUpperCase() === "MAKER" ? "MAKER" : "TAKER",
-      side: String(raw.side || "BUY").toUpperCase() === "SELL" ? "SELL" : "BUY",
-      outcome: String(raw.outcome || raw.token_side || "UP").toUpperCase() === "DOWN" ? "DOWN" : "UP",
-      limit_price: Number.isFinite(px) ? px : 0.50,
-      shares: Number.isFinite(Number(raw.shares ?? raw.size)) ? Number(raw.shares ?? raw.size) : 100,
-      send_ts_ms: raw.send_ts_ms !== undefined ? String(raw.send_ts_ms) : "",
-      ack_ts_ms: raw.ack_ts_ms !== undefined && raw.ack_ts_ms !== null ? String(raw.ack_ts_ms) : "",
-      status: ["FILLED", "KILLED", "UNFILLED", "REJECTED"].includes(st) ? st : "KILLED"
-    };
+    return true;
   }
 
-  function toApiOrderPayload(r, idx) {
+  function normalizeOrderObj(raw, idx = 1) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw rowErr(idx, "格式无效（须为订单对象）", "invalid order object");
+    }
+
+    const rawSlug = raw.slug !== undefined && raw.slug !== null && String(raw.slug).trim() !== ""
+      ? String(raw.slug).trim().toLowerCase()
+      : undefined;
+    const rawAssetVal = raw.asset !== undefined && raw.asset !== null && String(raw.asset).trim() !== ""
+      ? raw.asset
+      : raw.coin;
+    const rawWinVal = raw.window !== undefined && raw.window !== null && String(raw.window).trim() !== ""
+      ? raw.window
+      : raw.period;
+
+    let asset = rawAssetVal !== undefined && rawAssetVal !== null ? String(rawAssetVal).trim().toUpperCase() : "";
+    let win = rawWinVal !== undefined && rawWinVal !== null ? String(rawWinVal).trim().toLowerCase() : "";
+
+    if (rawSlug !== undefined) {
+      const m = rawSlug.match(SLUG_RE);
+      if (!m) {
+        throw rowErr(idx, " slug 格式无效", "invalid slug");
+      }
+      const sAsset = m[1].toUpperCase();
+      const sWin = m[2].toLowerCase();
+      if (asset && asset !== sAsset) {
+        throw rowErr(idx, `币种 (${asset}) 与 slug (${rawSlug}) 不一致`, `asset (${asset}) conflicts with slug (${rawSlug})`);
+      }
+      if (win && win !== sWin) {
+        throw rowErr(idx, `周期 (${win}) 与 slug (${rawSlug}) 不一致`, `window (${win}) conflicts with slug (${rawSlug})`);
+      }
+      asset = sAsset;
+      win = sWin;
+    } else {
+      if (!asset || !ASSET_RE.test(asset)) {
+        throw rowErr(idx, "缺少或无效的币种 asset", "missing or invalid asset (expected [A-Z0-9]{1,16})");
+      }
+      if (win !== "5m" && win !== "15m") {
+        throw rowErr(idx, "缺少或无效的周期 window（仅支持 5m 或 15m）", "missing or invalid window (expected 5m or 15m)");
+      }
+    }
+
+    const rawType = raw.type !== undefined && raw.type !== null && String(raw.type).trim() !== ""
+      ? raw.type
+      : (raw.role !== undefined && raw.role !== null && String(raw.role).trim() !== "" ? raw.role : raw.order_type);
+    const type = rawType !== undefined && rawType !== null ? String(rawType).trim().toUpperCase() : "";
+    if (type !== "TAKER" && type !== "MAKER") {
+      throw rowErr(idx, "缺少或无效的订单类型 type/role（仅支持 TAKER 或 MAKER）", "missing or invalid type/role (expected TAKER or MAKER)");
+    }
+
+    const side = raw.side !== undefined && raw.side !== null ? String(raw.side).trim().toUpperCase() : "";
+    if (side !== "BUY" && side !== "SELL") {
+      throw rowErr(idx, "缺少或无效的买卖方向 side（仅支持 BUY 或 SELL）", "missing or invalid side (expected BUY or SELL)");
+    }
+
+    const rawOut = raw.outcome !== undefined && raw.outcome !== null && String(raw.outcome).trim() !== ""
+      ? raw.outcome
+      : (raw.token_side !== undefined && raw.token_side !== null && String(raw.token_side).trim() !== "" ? raw.token_side : raw.token);
+    const outcome = rawOut !== undefined && rawOut !== null ? String(rawOut).trim().toUpperCase() : "";
+    if (outcome !== "UP" && outcome !== "DOWN") {
+      throw rowErr(idx, "缺少或无效的合约方向 outcome/token_side（仅支持 UP 或 DOWN）", "missing or invalid outcome/token_side (expected UP or DOWN)");
+    }
+
+    let st = raw.status !== undefined && raw.status !== null ? String(raw.status).trim().toUpperCase() : "";
+    if (st === "CANCELED" || st === "CANCELLED") st = "UNFILLED";
+    if (!["FILLED", "KILLED", "UNFILLED", "REJECTED"].includes(st)) {
+      throw rowErr(idx, "缺少或无效的状态 status（仅支持 FILLED / KILLED / UNFILLED / REJECTED）", "missing or invalid status");
+    }
+
+    let px = NaN;
+    if (raw.limit_price !== undefined && raw.limit_price !== null && String(raw.limit_price).trim() !== "") {
+      if (typeof raw.limit_price === "boolean") throw rowErr(idx, "价格格式无效", "invalid limit_price");
+      const lpStr = String(raw.limit_price).trim();
+      if (/^\d+(?:\.\d+)?\s*[c¢]$/i.test(lpStr)) {
+        px = +(Number(lpStr.replace(/[c¢\s]/gi, "")) / 100).toFixed(4);
+      } else {
+        px = Number(lpStr);
+      }
+    } else if (raw.limit_price_c !== undefined && raw.limit_price_c !== null && String(raw.limit_price_c).trim() !== "") {
+      if (typeof raw.limit_price_c === "boolean") throw rowErr(idx, "价格格式无效", "invalid limit_price_c");
+      px = +(Number(String(raw.limit_price_c).trim()) / 100).toFixed(4);
+    } else {
+      throw rowErr(idx, "缺少价格 limit_price", "missing limit_price");
+    }
+    if (!Number.isFinite(px) || px <= 0 || px >= 1) {
+      throw rowErr(idx, "价格须在 0 到 1 美元之间（如 0.52）", "limit_price must be in (0, 1)");
+    }
+
+    const rawSh = raw.shares !== undefined && raw.shares !== null && String(raw.shares).trim() !== ""
+      ? raw.shares
+      : raw.size;
+    if (rawSh === undefined || rawSh === null || typeof rawSh === "boolean" || String(rawSh).trim() === "") {
+      throw rowErr(idx, "缺少数量 shares/size", "missing shares/size");
+    }
+    const sh = Number(String(rawSh).trim());
+    if (!Number.isFinite(sh) || sh <= 0) {
+      throw rowErr(idx, "数量须大于 0", "shares must be > 0");
+    }
+
+    const sendRaw = raw.send_ts_ms !== undefined && raw.send_ts_ms !== null ? String(raw.send_ts_ms).trim() : "";
+    if (!sendRaw || typeof raw.send_ts_ms === "boolean") {
+      throw rowErr(idx, "缺少发单时间 send_ts_ms", "missing send_ts_ms");
+    }
+    const ackRaw = raw.ack_ts_ms !== undefined && raw.ack_ts_ms !== null ? String(raw.ack_ts_ms).trim() : "";
+    if (typeof raw.ack_ts_ms === "boolean") {
+      throw rowErr(idx, "回执时间格式无效", "invalid ack_ts_ms");
+    }
+
+    let filledSize;
+    if (raw.filled_size !== undefined && raw.filled_size !== null && String(raw.filled_size).trim() !== "") {
+      if (typeof raw.filled_size === "boolean") throw rowErr(idx, "成交数量格式无效", "invalid filled_size");
+      filledSize = Number(String(raw.filled_size).trim());
+      if (!Number.isFinite(filledSize) || filledSize < 0 || filledSize > sh || (filledSize > 0) !== (st === "FILLED")) {
+        throw rowErr(idx, "成交数量 filled_size 与订单状态不一致", "filled_size inconsistent with status/shares");
+      }
+    }
+
+    const rawId = raw.order_id !== undefined && raw.order_id !== null && String(raw.order_id).trim() !== ""
+      ? raw.order_id
+      : raw.attempt_id;
+    const out = {
+      order_id: String(rawId || `ORD-${idx}`).trim(),
+      asset,
+      window: win,
+      type,
+      side,
+      outcome,
+      limit_price: px,
+      shares: sh,
+      send_ts_ms: sendRaw,
+      ack_ts_ms: ackRaw,
+      status: st
+    };
+    if (rawSlug !== undefined) out.slug = rawSlug;
+    if (filledSize !== undefined) out.filled_size = filledSize;
+    return out;
+  }
+
+  function toApiOrderPayload(rawOrNorm, idx = 1) {
+    const r = normalizeOrderObj(rawOrNorm, idx);
     const sendMs = parseTimestampInput(r.send_ts_ms);
     if (!Number.isFinite(sendMs)) {
-      throw new Error(lang === "zh" ? `第 ${idx} 条订单发单时间格式无效` : `Row ${idx}: invalid send_ts_ms`);
+      throw rowErr(idx, "发单时间格式无效", "invalid send_ts_ms");
     }
     const ackMs = parseAckInput(r.ack_ts_ms, sendMs);
-    if (ackMs !== null && (!Number.isFinite(ackMs) || ackMs < sendMs)) {
-      throw new Error(lang === "zh" ? `第 ${idx} 条订单回执时间须大于等于发单时间` : `Row ${idx}: ack_ts_ms must be >= send_ts_ms`);
+    if (ackMs !== null && !Number.isFinite(ackMs)) {
+      throw rowErr(idx, "回执时间格式无效", "invalid ack_ts_ms");
     }
-    const px = Number(r.limit_price);
-    if (!Number.isFinite(px) || px <= 0 || px >= 1) {
-      throw new Error(lang === "zh" ? `第 ${idx} 条订单价格须在 0 到 1 美元之间（如 0.52）` : `Row ${idx}: limit_price must be in (0, 1)`);
-    }
-    const sh = Number(r.shares);
-    if (!Number.isFinite(sh) || sh <= 0) {
-      throw new Error(lang === "zh" ? `第 ${idx} 条订单数量须大于 0` : `Row ${idx}: shares must be > 0`);
+    if (ackMs !== null && ackMs < sendMs) {
+      throw rowErr(idx, "回执时间须大于等于发单时间", "ack_ts_ms must be >= send_ts_ms");
     }
     const out = {
       order_id: r.order_id || `ORD-${idx}`,
@@ -206,54 +357,443 @@
       type: r.type,
       side: r.side,
       outcome: r.outcome,
-      limit_price: px,
-      shares: sh,
+      limit_price: r.limit_price,
+      shares: r.shares,
       status: r.status
     };
     if (r.slug) out.slug = r.slug;
     if (ackMs !== null) out.ack_ts_ms = ackMs;
+    if (r.filled_size !== undefined) out.filled_size = r.filled_size;
     return out;
   }
 
+  function splitCsvLine(line) {
+    const cells = [];
+    let cur = "";
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (i + 1 < line.length && line[i + 1] === '"') {
+            cur += '"';
+            i += 1;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          cur += ch;
+        }
+      } else if (ch === '"') {
+        if (cur.trim() !== "") {
+          throw new Error(lang === "zh" ? "CSV 引号格式无效" : "Invalid CSV quote syntax");
+        }
+        cur = "";
+        inQuotes = true;
+      } else if (ch === ",") {
+        cells.push(cur.trim());
+        cur = "";
+      } else {
+        cur += ch;
+      }
+    }
+    if (inQuotes) {
+      throw new Error(lang === "zh" ? "CSV 引号未闭合" : "Unclosed CSV quote");
+    }
+    cells.push(cur.trim());
+    return cells;
+  }
+
   function parseBatchInputText(text) {
-    const trimmed = String(text || "").trim();
+    const trimmed = String(text || "").replace(/^\uFEFF/, "").trim();
     if (!trimmed) throw new Error(lang === "zh" ? "请输入或粘贴至少 1 条订单" : "Paste at least 1 order");
 
     if (trimmed.startsWith("[")) {
-      const arr = JSON.parse(trimmed);
-      if (!Array.isArray(arr) || !arr.length) throw new Error(lang === "zh" ? "JSON 数组为空" : "JSON array is empty");
+      let arr;
+      try {
+        arr = JSON.parse(trimmed);
+      } catch (_) {
+        throw new Error(lang === "zh" ? "JSON 数组格式无效" : "Invalid JSON array");
+      }
+      if (!Array.isArray(arr) || !arr.length) {
+        throw new Error(lang === "zh" ? "JSON 数组为空" : "JSON array is empty");
+      }
       return arr;
     }
     if (trimmed.startsWith("{")) {
       try {
         const obj = JSON.parse(trimmed);
-        if (obj && Array.isArray(obj.orders)) return obj.orders;
+        if (obj && Array.isArray(obj.orders)) {
+          if (!obj.orders.length) {
+            throw new Error(lang === "zh" ? "订单列表为空" : "Orders array is empty");
+          }
+          return obj.orders;
+        }
         return [obj];
-      } catch (_) {
-        return trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((l) => JSON.parse(l));
+      } catch (e) {
+        if (e && (e.message === "订单列表为空" || e.message === "Orders array is empty")) throw e;
+        const jsonLines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        return jsonLines.map((l, idx) => {
+          try {
+            const parsed = JSON.parse(l);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw rowErr(idx + 1, " JSON 对象格式无效", "invalid JSON object");
+            }
+            return parsed;
+          } catch (err) {
+            if (err && /^(第 \d+ 条|Row \d+:)/.test(err.message || "")) throw err;
+            throw rowErr(idx + 1, " JSON 解析失败", "invalid JSON syntax");
+          }
+        });
       }
     }
-    const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    if (lines.length < 2) {
+    const rawLines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const nonEmptyLines = [];
+    rawLines.forEach((line) => {
+      const cells = splitCsvLine(line);
+      if (cells.some((c) => c !== "")) nonEmptyLines.push(cells);
+    });
+    if (nonEmptyLines.length < 2) {
       throw new Error(lang === "zh" ? "CSV 须包含首行表头和至少 1 行数据" : "CSV requires a header line and at least 1 row");
     }
-    const headers = lines[0].split(",").map((h) => h.trim());
-    return lines.slice(1).map((line) => {
-      const vals = line.split(",").map((x) => x.trim());
+    const headers = nonEmptyLines[0];
+    return nonEmptyLines.slice(1).map((vals, rowIdx) => {
+      if (vals.length > headers.length && vals.slice(headers.length).some((x) => x !== "")) {
+        throw rowErr(rowIdx + 1, " CSV 列数超出表头", "CSV column count exceeds header");
+      }
       const obj = {};
       headers.forEach((h, idx) => {
-        if (vals[idx] !== undefined && vals[idx] !== "") obj[h] = vals[idx];
+        if (h && vals[idx] !== undefined && vals[idx] !== "") obj[h] = vals[idx];
       });
       return obj;
     });
   }
 
-  function rowsToCsv(rows) {
-    const cols = ["order_id", "asset", "window", "send_ts_ms", "ack_ts_ms", "type", "side", "outcome", "limit_price", "shares", "status"];
-    const body = rows.map((raw, i) => {
-      const r = normalizeOrderObj(raw, i + 1);
-      return [r.order_id, r.asset, r.window, r.send_ts_ms, r.ack_ts_ms, r.type, r.side, r.outcome, r.limit_price, r.shares, r.status].join(",");
+  function applyOrderFieldAliases(src) {
+    const out = {};
+    Object.keys(src || {}).forEach((k) => {
+      const v = src[k];
+      if (v !== undefined && v !== null && String(v).trim() !== "") {
+        out[k.trim()] = v;
+      }
     });
+    const aliasPairs = [
+      ["order_id", ["attempt_id", "id"]],
+      ["slug", ["market_slug", "round_slug"]],
+      ["asset", ["coin", "symbol", "ticker"]],
+      ["window", ["period", "horizon"]],
+      ["type", ["role", "order_type"]],
+      ["outcome", ["token_side", "token"]],
+      ["limit_price", ["price", "px"]],
+      ["limit_price_c", ["price_c", "px_c"]],
+      ["shares", ["size", "qty", "quantity"]],
+      ["send_ts_ms", ["send_ts", "send_ms", "send_time", "ts_ms"]],
+      ["ack_ts_ms", ["ack_ts", "ack_ms", "ack_time"]]
+    ];
+    aliasPairs.forEach(([dst, aliases]) => {
+      if (out[dst] === undefined) {
+        for (const al of aliases) {
+          if (out[al] !== undefined) {
+            out[dst] = out[al];
+            break;
+          }
+        }
+      }
+    });
+    if (out.ack_ts_ms === undefined) {
+      const rtt = out.rtt_ms ?? out.latency_ms;
+      if (rtt !== undefined) {
+        const rttStr = String(rtt).trim().replace(/^\+/, "");
+        if (rttStr) out.ack_ts_ms = `+${rttStr}`;
+      }
+    }
+    return out;
+  }
+
+  function pythonDictToJsonText(src) {
+    let out = "";
+    let i = 0;
+    while (i < src.length) {
+      const ch = src[i];
+      if (ch === '"') {
+        out += '"';
+        i += 1;
+        while (i < src.length) {
+          const c = src[i];
+          out += c;
+          i += 1;
+          if (c === "\\" && i < src.length) {
+            out += src[i];
+            i += 1;
+          } else if (c === '"') {
+            break;
+          }
+        }
+      } else if (ch === "'") {
+        out += '"';
+        i += 1;
+        while (i < src.length) {
+          const c = src[i];
+          i += 1;
+          if (c === "\\" && i < src.length) {
+            const nxt = src[i];
+            i += 1;
+            if (nxt === "'") out += "'";
+            else if (nxt === '"') out += '\\"';
+            else out += "\\" + nxt;
+          } else if (c === '"') {
+            out += '\\"';
+          } else if (c === "'") {
+            break;
+          } else {
+            out += c;
+          }
+        }
+        out += '"';
+      } else if (/[A-Za-z_]/.test(ch)) {
+        let j = i + 1;
+        while (j < src.length && /[A-Za-z0-9_]/.test(src[j])) j += 1;
+        const word = src.slice(i, j);
+        if (word === "None") out += "null";
+        else if (word === "True") out += "true";
+        else if (word === "False") out += "false";
+        else out += word;
+        i = j;
+      } else {
+        out += ch;
+        i += 1;
+      }
+    }
+    return out.replace(/,\s*([}\]])/g, "$1");
+  }
+
+  function extractBalancedObject(text) {
+    for (let start = text.indexOf("{"); start !== -1; start = text.indexOf("{", start + 1)) {
+      let depth = 0;
+      let quote = "";
+      for (let i = start; i < text.length; i += 1) {
+        const ch = text[i];
+        if (quote) {
+          if (ch === "\\" && i + 1 < text.length) {
+            i += 1;
+          } else if (ch === quote) {
+            quote = "";
+          }
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === "{") {
+          depth += 1;
+        } else if (ch === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            const candidate = text.slice(start, i + 1);
+            try {
+              const obj = JSON.parse(candidate);
+              if (obj && typeof obj === "object" && !Array.isArray(obj)) return obj;
+            } catch (_) {
+              try {
+                const obj = JSON.parse(pythonDictToJsonText(candidate));
+                if (obj && typeof obj === "object" && !Array.isArray(obj)) return obj;
+              } catch (_2) {
+                /* keep scanning */
+              }
+            }
+            break;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function parseHeaderlessCsvRow(cols) {
+    const mapCols = (names) => {
+      const o = {};
+      names.forEach((n, i) => {
+        if (cols[i] !== undefined && cols[i] !== "") o[n] = cols[i];
+      });
+      return o;
+    };
+    if (cols.length === 12 && SLUG_RE.test(cols[1])) {
+      return mapCols(["order_id", "slug", "asset", "window", "send_ts_ms", "ack_ts_ms", "type", "side", "outcome", "limit_price", "shares", "status"]);
+    }
+    if (cols.length === 11) {
+      return mapCols(["order_id", "asset", "window", "send_ts_ms", "ack_ts_ms", "type", "side", "outcome", "limit_price", "shares", "status"]);
+    }
+    if (cols.length === 10 && SLUG_RE.test(cols[1])) {
+      return mapCols(["order_id", "slug", "send_ts_ms", "ack_ts_ms", "type", "side", "outcome", "limit_price", "shares", "status"]);
+    }
+    if (cols.length === 10 && /^(5m|15m)$/i.test(cols[1])) {
+      return mapCols(["asset", "window", "send_ts_ms", "ack_ts_ms", "type", "side", "outcome", "limit_price", "shares", "status"]);
+    }
+    if (cols.length === 9 && SLUG_RE.test(cols[0])) {
+      return mapCols(["slug", "send_ts_ms", "ack_ts_ms", "type", "side", "outcome", "limit_price", "shares", "status"]);
+    }
+    throw new Error(
+      lang === "zh"
+        ? "无表头 CSV 须为标准 11 列格式 (order_id,asset,window,send_ts_ms,ack_ts_ms,type,side,outcome,limit_price,shares,status)"
+        : "Headerless CSV must match standard 11-column order format"
+    );
+  }
+
+  const KNOWN_ORDER_KEYS = new Set([
+    "order_id", "attempt_id", "id",
+    "slug", "market_slug", "round_slug",
+    "asset", "coin", "symbol", "ticker",
+    "window", "period", "horizon",
+    "type", "role", "order_type",
+    "side",
+    "outcome", "token_side", "token",
+    "limit_price", "price", "px", "limit_price_c", "price_c", "px_c",
+    "shares", "size", "qty", "quantity",
+    "send_ts_ms", "send_ts", "send_ms", "send_time", "ts_ms",
+    "ack_ts_ms", "ack_ts", "ack_ms", "ack_time", "rtt_ms", "latency_ms",
+    "status", "filled_size"
+  ]);
+
+  function polymicroParseOrderText(text) {
+    const trimmed = String(text ?? "").replace(/^\uFEFF/, "").trim();
+    if (!trimmed) {
+      throw new Error(lang === "zh" ? "请粘贴订单 JSON、日志或单行 CSV" : "Paste an order JSON, log snippet, or 1-row CSV");
+    }
+
+    let rawObj = null;
+
+    if (trimmed.startsWith("[")) {
+      let arr;
+      try {
+        arr = JSON.parse(trimmed);
+      } catch (_) {
+        arr = JSON.parse(pythonDictToJsonText(trimmed));
+      }
+      if (!Array.isArray(arr) || !arr.length) {
+        throw new Error(lang === "zh" ? "JSON 数组为空" : "JSON array is empty");
+      }
+      if (arr.length > 1) {
+        throw new Error(lang === "zh" ? "单笔粘贴仅支持 1 条订单，多笔请使用批量导入" : "Single-order paste expects 1 order; use Batch Import for multiple rows");
+      }
+      rawObj = arr[0];
+    } else {
+      const embedded = extractBalancedObject(trimmed);
+      if (embedded) {
+        if (Array.isArray(embedded.orders)) {
+          if (!embedded.orders.length) {
+            throw new Error(lang === "zh" ? "订单列表为空" : "Orders array is empty");
+          }
+          if (embedded.orders.length > 1) {
+            throw new Error(lang === "zh" ? "单笔粘贴仅支持 1 条订单，多笔请使用批量导入" : "Single-order paste expects 1 order; use Batch Import for multiple rows");
+          }
+          rawObj = embedded.orders[0];
+        } else {
+          rawObj = embedded;
+        }
+      }
+    }
+
+    if (!rawObj) {
+      const kvRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*("([^"\\]|\\.)*"|'([^'\\]|\\.)*'|[^\s,;)]+)/g;
+      const kvBag = {};
+      let matchedKnown = 0;
+      let m;
+      while ((m = kvRe.exec(trimmed)) !== null) {
+        const key = m[1].trim();
+        let val = m[2].trim();
+        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+          val = val.slice(1, -1);
+        }
+        if (val === "None" || val === "null") continue;
+        kvBag[key] = val;
+        if (KNOWN_ORDER_KEYS.has(key.toLowerCase())) {
+          kvBag[key.toLowerCase()] = val;
+          matchedKnown += 1;
+        }
+      }
+      if (matchedKnown >= 3) {
+        rawObj = kvBag;
+      }
+    }
+
+    if (!rawObj) {
+      const lines = trimmed
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => splitCsvLine(l))
+        .filter((cells) => cells.some((c) => c !== ""));
+
+      if (lines.length > 2) {
+        throw new Error(lang === "zh" ? "单笔粘贴仅支持 1 行订单数据，多行请使用批量导入" : "Single-order paste expects 1 data row; use Batch Import for multi-row CSV");
+      }
+      if (lines.length === 2) {
+        const headers = lines[0];
+        const vals = lines[1];
+        if (!headers.some((h) => KNOWN_ORDER_KEYS.has(h.toLowerCase()))) {
+          throw new Error(lang === "zh" ? "未识别的 CSV 表头字段" : "Unrecognized CSV header columns");
+        }
+        if (vals.length > headers.length && vals.slice(headers.length).some((x) => x !== "")) {
+          throw new Error(lang === "zh" ? "CSV 数据列数超出表头" : "CSV row has more columns than header");
+        }
+        rawObj = {};
+        headers.forEach((h, i) => {
+          if (h && vals[i] !== undefined && vals[i] !== "") rawObj[h.toLowerCase()] = vals[i];
+        });
+      } else if (lines.length === 1 && lines[0].length >= 2) {
+        const cols = lines[0];
+        if (cols.some((c) => c.toLowerCase() === "send_ts_ms" || c.toLowerCase() === "limit_price")) {
+          throw new Error(lang === "zh" ? "仅检测到 CSV 表头，请一并粘贴订单数据行" : "CSV header only; paste an order data row");
+        }
+        rawObj = parseHeaderlessCsvRow(cols);
+      }
+    }
+
+    if (!rawObj || typeof rawObj !== "object" || Array.isArray(rawObj)) {
+      throw new Error(lang === "zh" ? "无法解析为有效订单（支持 JSON、key=val 日志或单行 CSV）" : "Unable to parse order text (expected JSON, key=val log, or 1-row CSV)");
+    }
+
+    const aliased = applyOrderFieldAliases(rawObj);
+    const norm = normalizeOrderObj(aliased, 1);
+    const api = toApiOrderPayload(norm, 1);
+    const result = {
+      order_id: api.order_id,
+      asset: norm.asset,
+      window: norm.window,
+      type: norm.type,
+      role: norm.type,
+      side: norm.side,
+      outcome: norm.outcome,
+      token_side: norm.outcome,
+      limit_price: api.limit_price,
+      shares: api.shares,
+      size: api.shares,
+      send_ts_ms: api.send_ts_ms,
+      ack_ts_ms: api.ack_ts_ms !== undefined ? api.ack_ts_ms : null,
+      status: norm.status
+    };
+    if (api.slug) result.slug = api.slug;
+    if (api.filled_size !== undefined) result.filled_size = api.filled_size;
+    return result;
+  }
+
+  if (typeof window !== "undefined") {
+    window.polymicroParseOrderText = polymicroParseOrderText;
+  }
+
+  function rowsToCsv(rows) {
+    const normRows = rows.map((raw, i) => {
+      const r = normalizeOrderObj(raw, i + 1);
+      const sendMs = parseTimestampInput(r.send_ts_ms);
+      const keepSlug = r.slug && slugMatchesSelection(r.slug, r.asset, r.window, sendMs) ? r.slug : "";
+      return { r, keepSlug };
+    });
+    const includeSlug = normRows.some((x) => Boolean(x.keepSlug));
+    const cols = includeSlug
+      ? ["order_id", "slug", "asset", "window", "send_ts_ms", "ack_ts_ms", "type", "side", "outcome", "limit_price", "shares", "status"]
+      : ["order_id", "asset", "window", "send_ts_ms", "ack_ts_ms", "type", "side", "outcome", "limit_price", "shares", "status"];
+    const body = normRows.map(({ r, keepSlug }) => (
+      includeSlug
+        ? [r.order_id, keepSlug, r.asset, r.window, r.send_ts_ms, r.ack_ts_ms, r.type, r.side, r.outcome, r.limit_price, r.shares, r.status].join(",")
+        : [r.order_id, r.asset, r.window, r.send_ts_ms, r.ack_ts_ms, r.type, r.side, r.outcome, r.limit_price, r.shares, r.status].join(",")
+    ));
     return [cols.join(","), ...body].join("\n");
   }
 
@@ -267,7 +807,14 @@
      ========================================================= */
   function loadIntoQueryBar(rawRow) {
     const r = normalizeOrderObj(rawRow, 1);
-    document.getElementById("sAsset").value = r.asset;
+    const assetEl = document.getElementById("sAsset");
+    if (assetEl.tagName === "SELECT" && !Array.from(assetEl.options).some((o) => o.value === r.asset)) {
+      const opt = document.createElement("option");
+      opt.value = r.asset;
+      opt.textContent = r.asset;
+      assetEl.appendChild(opt);
+    }
+    assetEl.value = r.asset;
     document.getElementById("sWindow").value = r.window;
     document.getElementById("sType").value = r.type;
     document.getElementById("sDir").value = `${r.side}_${r.outcome}`;
@@ -276,25 +823,36 @@
     document.getElementById("sSendTs").value = r.send_ts_ms;
     document.getElementById("sAckTs").value = r.ack_ts_ms;
     document.getElementById("sStatus").value = r.status;
-    document.getElementById("sAsset").dataset.orderId = r.order_id;
+    assetEl.dataset.orderId = r.order_id;
+    const sendMs = parseTimestampInput(r.send_ts_ms);
+    assetEl.dataset.slug = r.slug && slugMatchesSelection(r.slug, r.asset, r.window, sendMs) ? r.slug : "";
     updateResolvedHint();
   }
 
   function readQueryBarOrder(orderIdOverride = null) {
+    const assetEl = document.getElementById("sAsset");
+    const asset = assetEl.value;
+    const win = document.getElementById("sWindow").value;
+    const sendRaw = document.getElementById("sSendTs").value;
     const [side, outcome] = document.getElementById("sDir").value.split("_");
-    return {
-      order_id: orderIdOverride || document.getElementById("sAsset").dataset.orderId || "ORD-1",
-      asset: document.getElementById("sAsset").value,
-      window: document.getElementById("sWindow").value,
+    const out = {
+      order_id: orderIdOverride || assetEl.dataset.orderId || "ORD-1",
+      asset,
+      window: win,
       type: document.getElementById("sType").value,
       side,
       outcome,
       limit_price: document.getElementById("sPrice").value,
       shares: document.getElementById("sShares").value,
-      send_ts_ms: document.getElementById("sSendTs").value,
+      send_ts_ms: sendRaw,
       ack_ts_ms: document.getElementById("sAckTs").value,
       status: document.getElementById("sStatus").value
     };
+    const savedSlug = assetEl.dataset.slug || "";
+    if (savedSlug && slugMatchesSelection(savedSlug, asset, win, parseTimestampInput(sendRaw))) {
+      out.slug = savedSlug;
+    }
+    return out;
   }
 
   function updateResolvedHint() {
@@ -432,9 +990,16 @@
 
     if (includeCex) {
       const imp = v.primary_cex_impulse;
-      const cexTxt = imp
-        ? `<span class="mono">${escHtml(imp.venue)} ${imp.jump_bps >= 0 ? "+" : ""}${imp.jump_bps} bps (${zh ? "提前 " : "-"}${imp.lead_before_ref_ms.toFixed(1)} ms)</span>`
-        : `<span class="t-muted">${zh ? "前 300ms 无显著跨所异动" : "No significant CEX jump in prior 300ms"}</span>`;
+      const venues = apiData?.rounds?.[v.slug]?.venues;
+      const hasCexArchive = Array.isArray(venues) && venues.length > 0;
+      let cexTxt;
+      if (imp) {
+        cexTxt = `<span class="mono">${escHtml(imp.venue)} ${imp.jump_bps >= 0 ? "+" : ""}${imp.jump_bps} bps (${zh ? "提前 " : "-"}${imp.lead_before_ref_ms.toFixed(1)} ms)</span>`;
+      } else if (!hasCexArchive) {
+        cexTxt = `<span class="t-muted">${zh ? "该场次未加载毫秒级 CEX 归档（仅 CLOB 归因）" : "No millisecond CEX archive loaded for this round (CLOB-only attribution)"}</span>`;
+      } else {
+        cexTxt = `<span class="t-muted">${zh ? "前 300ms 无显著跨所异动" : "No significant CEX jump in prior 300ms"}</span>`;
+      }
       rows.push([zh ? "外部行情" : "External Feed", cexTxt]);
     }
 
@@ -732,7 +1297,7 @@
     const inputRows = [
       ["order_id", "string", false, '"ORD-T1"', zh ? "订单自定义编号（兼容别名 attempt_id）；未填时自动按序号生成。" : "Order identifier (alias: attempt_id); auto-numbered when omitted."],
       ["slug", "string", false, '"btc-updown-5m-1798425600"', zh ? "市场场次标识；未填时由 asset + window + send_ts_ms 自动计算。" : "Round slug; derived automatically from asset + window + send_ts_ms when omitted."],
-      ["asset", "string", true, '"BTC"', zh ? "币种代码（BTC / ETH / SOL，已传 slug 时可省）。" : "Asset ticker (BTC / ETH / SOL; optional if slug is set)."],
+      ["asset", "string", true, '"BTC"', zh ? "币种代码（如 BTC / ETH / SOL / XRP / BNB / DOGE / HYPE，已传 slug 时可省）。" : "Asset ticker ([A-Z0-9]{1,16}, e.g. BTC / ETH / SOL / XRP / BNB / DOGE / HYPE; optional if slug is set)."],
       ["window", "string", true, '"5m"', zh ? "市场周期：5m 或 15m（已传 slug 时可省）。" : "Round window: 5m or 15m (optional if slug is set)."],
       ["send_ts_ms", "float64", true, "1798425605816.4", zh ? "客户端发单 Unix 毫秒时间戳。" : "Client order send timestamp in Unix milliseconds."],
       ["ack_ts_ms", "float64", false, "1798425605890.4", zh ? "客户端收到交易所成交或撤单回执的 Unix 毫秒时间戳。" : "Client exchange receipt timestamp in Unix milliseconds."],
@@ -747,7 +1312,7 @@
     const outcomeRows = [
       ["FILLED", "TAKER / MAKER", zh ? "订单正常成交（status == FILLED）。" : "Order filled (status == FILLED)."],
       ["CANCELED_IN_FLIGHT", "TAKER", zh ? "发单时刻盘口挂单充足，但在订单飞往交易所途中（send_ts_ms 之后、ack_ts_ms 之前）被做市商撤单。" : "Sufficient depth at send_ts_ms, removed by maker cancels while order was in flight."],
-      ["TAKEN_IN_FLIGHT", "TAKER", zh ? "发单时刻盘口挂单充足，但在在途期间被其他交易者的吃单抢先成交。" : "Sufficient depth at send_ts_ms, consumed by competing trades while in flight."],
+      ["TAKEN_IN_FLIGHT", "TAKER", zh ? "发单时刻盘口挂单充足，但在途期间被其他交易者抢先吃掉。" : "Sufficient depth at send_ts_ms, consumed by competing trades while in flight."],
       ["CANCELED_BEFORE_SEND", "TAKER", zh ? "客户端发出订单前 1 秒内，目标价位挂单已被对手撤空。" : "Target depth was already canceled within 1000ms prior to send_ts_ms."],
       ["TAKEN_BEFORE_SEND", "TAKER", zh ? "客户端发出订单前 1 秒内，目标价位挂单已被其他吃单买走。" : "Target depth was already taken within 1000ms prior to send_ts_ms."],
       ["NOT_MARKETABLE", "TAKER", zh ? "发单时刻委托限价未达到对手盘最优报价，且前 1 秒无挂单消失事件。" : "Limit price did not cross prevailing best quote at send_ts_ms."],
@@ -935,13 +1500,20 @@ curl -sS -X POST http://127.0.0.1:18920/api/v1/analyze \\
     document.getElementById("btnRunSingle").textContent = zh ? "诊断" : "Diagnose";
     document.getElementById("btnOpenBatchModal").textContent = zh ? "批量导入" : "Batch Import";
 
-    document.getElementById("optPresetPlaceholder").textContent = zh ? "示例数据..." : "Examples...";
-    document.getElementById("optInFlight").textContent = zh ? "示例：在途被撤单" : "Example: Canceled in flight";
-    document.getElementById("optPreSend").textContent = zh ? "示例：发单前已撤" : "Example: Canceled pre-send";
-    document.getElementById("optSweep").textContent = zh ? "示例：在途被抢单" : "Example: Taken in flight";
-    document.getElementById("optFilled").textContent = zh ? "示例：正常成交单" : "Example: Filled order";
-    document.getElementById("optBatchTaker").textContent = zh ? "示例：批量吃单 (4 笔)" : "Example: Taker batch (4)";
-    document.getElementById("optBatchMaker").textContent = zh ? "示例：批量挂单 (3 笔)" : "Example: Maker batch (3)";
+    const setTxt = (id, text) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = text;
+    };
+    const nTaker = samplePresets.taker.length || 5;
+    const nMaker = samplePresets.maker.length || 3;
+    setTxt("optPresetPlaceholder", zh ? "示例数据..." : "Examples...");
+    setTxt("optCexCancel", zh ? "示例：跨所跳价撤单" : "Example: CEX-led cancel");
+    setTxt("optInFlight", zh ? "示例：在途被撤单" : "Example: Canceled in flight");
+    setTxt("optPreSend", zh ? "示例：发单前已撤" : "Example: Canceled pre-send");
+    setTxt("optSweep", zh ? "示例：在途被抢单" : "Example: Taken in flight");
+    setTxt("optFilled", zh ? "示例：正常成交单" : "Example: Filled order");
+    setTxt("optBatchTaker", zh ? `示例：批量吃单 (${nTaker} 笔)` : `Example: Taker batch (${nTaker})`);
+    setTxt("optBatchMaker", zh ? `示例：批量挂单 (${nMaker} 笔)` : `Example: Maker batch (${nMaker})`);
 
     document.getElementById("inpOrderSearch").placeholder = zh ? "搜索订单 ID 或结果..." : "Filter by ID or result...";
     document.getElementById("btnEditCurrentBatch").textContent = zh ? "编辑列表" : "Edit Batch";
@@ -1010,6 +1582,20 @@ curl -sS -X POST http://127.0.0.1:18920/api/v1/analyze \\
     }
   });
 
+  document.getElementById("sSendTs").addEventListener("paste", (e) => {
+    const text = (e.clipboardData || window.clipboardData)?.getData("text") || "";
+    if (!/[{,=]/.test(text)) return;
+    try {
+      const parsed = polymicroParseOrderText(text);
+      e.preventDefault();
+      document.getElementById("selPreset").value = "";
+      document.getElementById("singleErr").textContent = "";
+      loadIntoQueryBar(parsed);
+    } catch (_) {
+      /* fall back to normal text paste */
+    }
+  });
+
   document.getElementById("btnRunSingle").addEventListener("click", async () => {
     try {
       const payload = toApiOrderPayload(readQueryBarOrder(), 1);
@@ -1027,9 +1613,15 @@ curl -sS -X POST http://127.0.0.1:18920/api/v1/analyze \\
     const m = samplePresets.maker;
     document.getElementById("singleErr").textContent = "";
     try {
-      if (key.startsWith("s_") && t.length >= 4) {
-        const idxMap = { s_presend: 0, s_inflight: 1, s_sweep: 2, s_filled: 3 };
-        const chosen = t[idxMap[key] ?? 1];
+      if (key === "s_queue" && m.length) {
+        const chosen = m.find((x) => x.order_id === "ORD-M1") || m[0];
+        loadIntoQueryBar(chosen);
+        await runServerAnalysis([toApiOrderPayload(readQueryBarOrder(chosen.order_id), 1)]);
+      } else if (key.startsWith("s_") && t.length) {
+        const idMap = { s_presend: "ORD-T1", s_inflight: "ORD-T2", s_sweep: "ORD-T3", s_filled: "ORD-T4", s_cex: "ORD-T5" };
+        const idxMap = { s_presend: 0, s_inflight: 1, s_sweep: 2, s_filled: 3, s_cex: 4 };
+        const targetId = idMap[key];
+        const chosen = (targetId && t.find((x) => x.order_id === targetId)) || t[idxMap[key] ?? 1] || t[0];
         loadIntoQueryBar(chosen);
         await runServerAnalysis([toApiOrderPayload(readQueryBarOrder(chosen.order_id), 1)]);
       } else if (key === "b_taker" && t.length) {
@@ -1182,7 +1774,7 @@ curl -sS -X POST http://127.0.0.1:18920/api/v1/analyze \\
         switchView("docs");
       }
       const presetParam = params.get("preset");
-      if (presetParam && ["s_inflight", "s_presend", "s_sweep", "s_filled", "b_taker", "b_maker"].includes(presetParam)) {
+      if (presetParam && ["s_cex", "s_inflight", "s_presend", "s_sweep", "s_filled", "s_queue", "b_taker", "b_maker"].includes(presetParam)) {
         const sel = document.getElementById("selPreset");
         sel.value = presetParam;
         sel.dispatchEvent(new Event("change"));
