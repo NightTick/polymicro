@@ -16,7 +16,7 @@
 
 - **未成交吃单去向归因**：区分对手盘减少来自做市商撤单还是竞争吃单成交，按客户端收发窗口划分为发单前消失 `CANCELED_BEFORE_SEND`、`TAKEN_BEFORE_SEND`，在途消失 `CANCELED_IN_FLIGHT`、`TAKEN_IN_FLIGHT`，以及委托限价未达对手盘 `NOT_MARKETABLE`。
 - **被动挂单 FIFO 排队区间**：针对按价位聚合的公开 L2 行情，同步跟踪乐观、对数加权期望、悲观三条剩余前排股数边界 `QUEUE_NOT_REACHED` 与驻留期同价成交量。
-- **点差摩擦、动态手续费与价格漂移**：按订单发生时刻的一档报价拆算点差、量加权公允价偏差、`p * (1 - p)` 动态吃单费，以及事件后 +100 毫秒至 +30 秒的中间价变化。
+- **点差摩擦、动态手续费与价格漂移**：按订单发生时刻的一档报价拆算点差、一档加权中价偏差、`p * (1 - p)` 动态吃单费，以及事件后 +100 毫秒至 +30 秒的中间价变化。
 - **可选跨所毫秒异动对齐**：接入币安、Coinbase 或 OKX 毫秒级最优买卖报价时，自动检索事件前 300 毫秒窗口内是否先出现 3.5 基点以上的外部跳价。
 - **单一确定性计算引擎**：命令行批处理报表、本地网页检视器与 Python 接口共用同一个 `ForensicsEngine`，全程免私钥、不侵入实盘代码。
 
@@ -50,6 +50,12 @@ export POLYMICRO_TAPE_URL="https://tca.velotickdata.com"
 export POLYMICRO_API_KEY="pm_trial_..."
 polymicro analyze --orders my_orders.csv --out report.html
 ```
+
+### 运行与数据源模式
+
+- **离线本地 Parquet 回放**：传 `--tape-dir` 直接读取内置 `examples/tapes/` 样本，或自行录制的 Polymarket L2 与外盘 Parquet 目录，全程离线复现。
+- **本地 CLI + 远程场次按需缓存**：配置 `POLYMICRO_TAPE_URL` 与 `POLYMICRO_API_KEY`，按需拉取公开场次行情至本地 `~/.cache/polymicro/tapes/`，免去自建伦敦 7×24 小时 Polymarket L2 与四所 CEX WebSocket 录制端。私有 `orders.csv` 或 `.jsonl` 订单文件全程留在本地磁盘，不上传服务器。
+- **交互式网页检视器**：运行 `polymicro serve` 在本地 `http://127.0.0.1:18920` 查看单笔盘口变动与排队区间，或直接访问在线检视台 [tca.velotickdata.com](https://tca.velotickdata.com)。
 
 ### Python 调用示例
 
@@ -109,9 +115,9 @@ for raw in orders:
   <img alt="毫秒级订单簿回放原理：在途做市商撤单、在途竞争吃单抢跑与被动挂单三轨 FIFO 排队区间" src="assets/hero-light.svg" width="100%">
 </picture>
 
-1. **二元镜像账本统一映射**：同一市场内 `UP` 与 `DOWN` 合约价格之和恒为 1，按 `q` 买入 `DOWN` 等价于按 `1 - q` 卖出 `UP`。回放器把双侧快照与增量统一投影至 0.01 美分精度的 `UP` 价格网格，并按 `(epoch, seq)` 过滤双侧镜像广播，避免同一笔撤单或成交重复记账。
-2. **原生序号推进与接收时钟分离**：账本状态严格按交易所原生 `(epoch, seq)` 依赖序推进，客户端物理可见时刻以采集端接收时间 `recv_ts_ns` 为准。遇到断号或 `gap_reset` 时账本立即失效直至下一帧完整 `SNAPSHOT` 重建，跨越断序区间的订单诚实返回 `UNKNOWN`。
-3. **挂单减少量水量守恒核销**：任意价位挂单减少量恒等于同价公开成交量与做市商撤单量之和。匹配器在 `[-35 ms, +85 ms]` 接收抖动窗内对每笔同方向同价位公开成交最多核销一次，未被成交核销的剩余减少量即为确定性撤单。
+1. **二元镜像盘口统一映射**：同一市场内 `UP` 与 `DOWN` 合约价格之和恒为 1，按 `q` 买入 `DOWN` 等价于按 `1 - q` 卖出 `UP`。回放器把双侧快照与增量统一投影至 0.01 美分精度的 `UP` 价格网格，并按 `(epoch, seq)` 过滤双侧镜像广播，避免同一笔撤单或成交重复计入。
+2. **原生序号推进与接收时钟分离**：盘口状态严格按交易所原生 `(epoch, seq)` 依赖序推进，客户端物理可见时刻以采集端接收时间 `recv_ts_ns` 为准。遇到断号或 `gap_reset` 时盘口立即失效直至下一帧完整 `SNAPSHOT` 重建，跨越断序区间的订单诚实返回 `UNKNOWN`。
+3. **挂单减少量逐笔拆解**：任意价位挂单减少量恒等于同价公开成交量与做市商撤单量之和。匹配器在 -35 毫秒至 +85 毫秒接收抖动窗内对每笔同方向同价位公开成交最多配对抵扣一次，未被成交抵扣的剩余减少量即为确定性撤单。
 4. **客户端收发窗口直接切分**：引擎内部不预设任何交易所停留延迟常数，直接比对限价内可成交深度跌破委托股数的毫秒时刻 `depletion_ts_ms` 与订单 `[send_ts_ms, ack_ts_ms]` 区间。
 
 ## 运行环境与数据要求
@@ -132,7 +138,7 @@ ORD-T2,BTC,5m,1798425305427.0,1798425305501.0,TAKER,BUY,UP,0.50,120,KILLED
 |---|---|---|---|
 | `round_meta.parquet` | 必选，单行 | `slug` | 场次起止时间、合约资产 ID、动态费率参数、初始最小价位与结算结果 |
 | `poly_deltas.parquet` | 必选 | 原生 `(epoch, seq)` 依赖序 | 含 `recv_ts_ns` 的 L2 `SNAPSHOT`、`DELTA`、`BBO` 与 `TICK_CHANGE` 事件流 |
-| `poly_trades.parquet` | 必选，可空表 | `recv_ts_ns` 升序 | 用于挂单减少量核销的公开逐笔成交 |
+| `poly_trades.parquet` | 必选，可空表 | `recv_ts_ns` 升序 | 用于挂单减少量逐笔拆解的公开逐笔成交 |
 | `cex_ticks_ms.parquet` | 可选插件 | 各所内 `recv_ts_ns` 升序 | 毫秒级外盘最优报价：`BN_PERP`、`BN_SPOT`、`CB_SPOT`、`OKX_SWAP` |
 | `settlement_ticks_1s.parquet` | 可选插件 | `ts_s` 升序 | 尾盘结算窗口逐秒参考现价与滚动结算均价 |
 

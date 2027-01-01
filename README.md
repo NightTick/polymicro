@@ -51,6 +51,12 @@ export POLYMICRO_API_KEY="pm_trial_..."
 polymicro analyze --orders my_orders.csv --out report.html
 ```
 
+### Execution & Data Modes
+
+- **Offline local Parquet tapes (`--tape-dir`)**: Run reproducible offline diagnostics on the built-in `examples/tapes/` fixtures or self-recorded Polymarket L2 and CEX Parquet directories with zero network calls.
+- **Local CLI + remote round tape cache (`POLYMICRO_TAPE_URL` + `POLYMICRO_API_KEY`)**: Pull public market round tapes on demand into `~/.cache/polymicro/tapes/` so you can analyze live rounds without running a 24/7 London Polymarket L2 and 4-CEX WebSocket recorder. Your private `orders.csv` or `.jsonl` file stays on local disk and is never uploaded.
+- **Interactive Web Inspector (`polymicro serve` or [tca.velotickdata.com](https://tca.velotickdata.com))**: Start the single-order waterfall and queue inspector locally on `http://127.0.0.1:18920` over `--tape-dir` or `POLYMICRO_TAPE_URL`, or inspect rounds directly in the browser at [tca.velotickdata.com](https://tca.velotickdata.com).
+
 ### Python API
 
 Evaluating two real `KILLED` taker attempts from `btc-updown-5m-1798425300` (~74 ms round-trip ack):
@@ -111,7 +117,7 @@ for raw in orders:
 
 1. **Unified binary ladder (`p_UP + p_DOWN = 1`)**: Buying `DOWN` at `q` matches against selling `UP` at `1 - q`. Both token streams are projected onto one 0.01-cent integer `UP` grid and deduplicated by `(epoch, seq)` so mirrored broadcasts never double-count trades or cancels.
 2. **Sequence order vs. receipt clock**: Book state advances strictly in native `(epoch, seq)` dependency order while client visibility is gated by collector receipt timestamp `recv_ts_ns`. Sequence gaps (`gap_reset`) invalidate the book until the next full `SNAPSHOT` and mark overlapping orders `UNKNOWN`.
-3. **Volume conservation on depth drops**: Every negative L2 size change equals matched public trades plus maker cancellations. Each public print at the same unified price and side is consumed at most once within a `[-35 ms, +85 ms]` receipt jitter window; unmatched reductions are deterministic maker cancels.
+3. **Volume conservation on depth drops**: Every negative L2 size change equals matched public trades plus maker cancellations. Each public print at the same unified price and side is consumed at most once within a -35 ms to +85 ms receipt jitter window; unmatched reductions are deterministic maker cancels.
 4. **Direct client window split**: Contains zero hardcoded exchange hold constants, comparing the exact millisecond `depletion_ts_ms` when fillable depth fell below order size directly against `[send_ts_ms, ack_ts_ms]`.
 
 ## Requirements & Data Format
